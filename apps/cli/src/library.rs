@@ -15,7 +15,7 @@ use dj_organizer_dedupe::{
 };
 use dj_organizer_export::names::{printable, printable_path};
 use dj_organizer_scan::{
-    ScanOptions,
+    Progress, ScanOptions,
     files::{Mounts, bytes_path},
     scan,
 };
@@ -165,7 +165,7 @@ fn run_scan(s: &mut Session, dirs: &[PathBuf], show_skipped: bool) -> anyhow::Re
             s.layout.playlists(),
         ],
         mounts: Mounts::read()?,
-        progress: &mut progress("Reading tags"),
+        progress: &mut scan_progress(),
     };
     let r = scan(&mut s.lib, dirs, opt)?;
     println!(
@@ -405,6 +405,34 @@ fn show(kind: &str, lines: &[String]) {
 
 fn size(bytes: i64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+/// Both phases of a scan on one line of the terminal each.
+fn scan_progress() -> impl FnMut(Progress) {
+    let shown = std::io::stderr().is_terminal();
+    let mut looking = false;
+    move |p| {
+        if !shown {
+            return;
+        }
+        match p {
+            Progress::Looking { current, .. } => {
+                looking = true;
+                eprint!("\r\x1b[K{}", p.line(&printable_path(current)));
+            }
+            Progress::Reading { done, total } => {
+                if std::mem::take(&mut looking) {
+                    eprintln!();
+                }
+                if total > 0 {
+                    eprint!("\r\x1b[K{}", p.line(""));
+                    if done >= total {
+                        eprintln!();
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn progress(what: &'static str) -> impl FnMut(usize, usize) {
