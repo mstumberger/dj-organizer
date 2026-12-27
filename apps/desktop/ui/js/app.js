@@ -32,30 +32,68 @@ export async function ask(cmd, args) {
   }
 }
 
-/** A long call with the progress bar. One at a time; Rust enforces it too. */
-export async function job(title, cmd, args, { cancel = false } = {}) {
-  if (app.busy) {
-    message(`${app.busy} is still running. Wait for it to end.`);
+// Scanning and analysing run side by side; every other job runs alone. Rust enforces it too.
+const running = new Map();
+const beside = { scan: ['scan', 'alone'], analyze: ['alone'] };
+
+export const isRunning = (kind) => running.has(kind);
+
+function marks() {
+  app.busy = running.values().next().value?.title ?? null;
+  document.body.classList.toggle('busy', running.has('alone'));
+  document.body.classList.toggle('scanning', running.has('scan'));
+}
+
+function jobText(p, kind) {
+  const of = p.total ? `: ${p.done} of ${p.total}` : '';
+  const note = p.message ? `${p.message.startsWith(',') ? '' : ' '}${p.message}` : '';
+  const waiting = kind === 'analyze' && p.waiting ? `, ${p.waiting} waiting` : '';
+  return `${p.step}${of}${note}${waiting}`;
+}
+
+/**
+ * A long call with a progress bar. An analysis asked for while one runs waits in its queue; the
+ * answer then says so.
+ */
+export async function job(title, cmd, args, { cancel = false, kind = 'alone', progress = null } = {}) {
+  if (kind === 'analyze' && running.has(kind)) {
+    const queued = await ask(cmd, args);
+    if (queued?.queued) running.get(kind)?.waiting(queued.waiting);
+    return queued;
+  }
+  const blocker = (beside[kind] ?? [...running.keys()]).find((k) => running.has(k));
+  if (blocker) {
+    message(`${running.get(blocker).title} is still running. Wait for it to end.`);
     return undefined;
   }
-  app.busy = title;
-  document.body.classList.add('busy');
-  const bar = $('job-bar');
-  const button = $('job-cancel');
-  $('job').hidden = false;
-  $('job-text').textContent = title;
-  bar.removeAttribute('value');
-  button.hidden = !cancel;
-  button.disabled = false;
-  button.onclick = () => {
-    button.disabled = true;
-    $('job-text').textContent = 'Stopping...';
-    call('cancel');
+  const bar = h('progress', { 'aria-label': `${title} progress` });
+  const text = h('span', { role: 'status' }, title);
+  const button = h('button', { type: 'button', hidden: !cancel }, 'Cancel');
+  const row = h('div', { class: 'job' }, text, bar, button);
+  let last = { step: title, done: 0, total: 0, message: '', waiting: 0 };
+  const show = () => {
+    text.textContent = text.title = jobText(last, kind);
   };
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    text.textContent = 'Stopping...';
+    call('cancel', { what: kind === 'alone' ? 'scan' : kind });
+  });
+  running.set(kind, {
+    title,
+    waiting: (n) => {
+      last.waiting = n;
+      if (!button.disabled) show();
+    },
+  });
+  marks();
+  $('jobs').append(row);
   try {
     return await call(cmd, args, (p) => {
+      progress?.(p);
       if (button.disabled) return;
-      $('job-text').textContent = `${p.step}${p.total ? `: ${p.done} of ${p.total}` : ''} ${p.message}`;
+      last = p;
+      show();
       if (p.total) {
         bar.max = p.total;
         bar.value = p.done;
@@ -65,13 +103,13 @@ export async function job(title, cmd, args, { cancel = false } = {}) {
     message(String(error));
     return undefined;
   } finally {
-    app.busy = null;
-    document.body.classList.remove('busy');
-    $('job').hidden = true;
+    running.delete(kind);
+    marks();
+    row.remove();
   }
 }
 
-function dialog(title, body, buttons) {
+export function dialog(title, body, buttons) {
   return new Promise((resolve) => {
     const back = document.activeElement;
     let answer = null;
@@ -173,7 +211,15 @@ export async function chooseHome() {
     if (!yes) return;
     done = await ask('set_home', { path, create: true });
   }
-  if (done) await app.refresh(true);
+  if (!done) return;
+  await app.refresh(true);
+  if (!done.offer_scan) return;
+  const chosen = app.state.home;
+  const yes = await confirm('Scan the master folder?', [
+    `${chosen} holds music and the library is still empty.`,
+    'Scanning only reads the files and notes what it finds.',
+  ], 'Scan it');
+  if (yes) await app.scanFolder(path);
 }
 
 /** Picks one track of the library by searching. Gives the row, or null. */

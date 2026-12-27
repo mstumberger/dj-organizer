@@ -22,10 +22,18 @@ The master folder is `--home`, or `DJ_ORGANIZER_HOME`, or `/mnt/wd2tb/DJ`. It mu
 | Turn folders into playlists | `dj-organizer playlists import <folder>` | no |
 | Show the plan | `dj-organizer organize` | no |
 | Tidy up | `dj-organizer organize --apply` | moves, with `dj-organizer undo <run>` |
-| BPM, key, grid | `dj-organizer analyze`, then `dj-organizer review` | no |
+| BPM, key, grid, waveform | `dj-organizer analyze [--bpm 145-165]`, then `dj-organizer review` | no |
 | Build a set | `dj-organizer build-set --minutes 60 --name Friday` | no |
 | Copy to a stick | `dj-organizer export Friday --to <mount>` | writes to the stick |
 | Unplug a stick safely | `dj-organizer eject /dev/sdx` | no |
+
+In the window the order is: Add folder, which scans it at once (Scan again repeats it); tracks appear while it runs; then the analysis dialog opens,
+where you choose the tracks and the expected BPM. Every track shows its results as soon as it is done. A right click on a track, the menu key,
+Shift+F10 or its `...` button analyses it (or all selected tracks) again. An analysis asked for while one runs waits for it, and a scan can run beside it.
+Moving files, playlists and sticks wait until both have ended.
+
+The expected BPM decides where half and double readings go. A range narrower than an octave is searched as the octave around its middle, and a tempo
+outside it is kept and marked to check.
 
 Before the first `organize --apply`, back up the music and the rekordbox library: moving files breaks the paths in rekordbox.
 Only `purge` deletes music. Only `format` erases a drive, after you type its name.

@@ -189,7 +189,7 @@ impl App {
             step: "Erasing and checking. Do not unplug the stick.".into(),
             done: 0,
             total: 0,
-            message: String::new(),
+            ..Progress::default()
         });
         let _quiet = self.quiet();
         let r = self.disks.format(&approved, &protected, &label)?;
@@ -223,7 +223,7 @@ impl App {
             step: "Ejecting. Do not unplug the stick yet.".into(),
             done: 0,
             total: 0,
-            message: String::new(),
+            ..Progress::default()
         });
         let _quiet = self.quiet();
         let done = self.disks.eject(&shown, &protected);
@@ -256,6 +256,7 @@ impl App {
                 done: p.done,
                 total: p.total,
                 message: lines(&p.message),
+                ..Progress::default()
             });
         });
         // Also after an error: what was written should be on the stick before somebody pulls it.

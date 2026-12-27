@@ -498,7 +498,7 @@ fn cancel_stops_and_one_job_runs_at_a_time() {
     let out = f
         .app
         .dispatch("scan", json!({"folders": [f.path("music")]}), &mut |_| {
-            inside = Some(f.run("analyze", json!({})));
+            inside = Some(f.run("duplicates", json!({})));
             f.ok("cancel", Value::Null);
         })
         .unwrap();
@@ -705,4 +705,238 @@ fn export_needs_playlists_and_a_real_stick() {
     let f = Fixture::new();
     f.refused("export", json!({"playlists": [], "mount": "/run/media/x"}));
     f.refused("export", json!({"playlists": [1], "mount": f.path("DJ")}));
+}
+
+#[test]
+fn cancel_stops_a_scan_while_it_looks_for_music() {
+    let f = Fixture::new();
+    wav(&f.path("old/one.wav"), 61, 140.0, 1);
+    f.ok("scan", json!({"folders": [f.path("old")]}));
+    for i in 0..50 {
+        fs::create_dir_all(f.path(&format!("big/{i}"))).unwrap();
+    }
+    wav(&f.path("big/two.wav"), 61, 140.0, 2);
+    let mut steps = Vec::new();
+    let done = f
+        .app
+        .dispatch("scan", json!({"folders": [f.path("big")]}), &mut |p| {
+            steps.push(p.step);
+            f.ok("cancel", Value::Null);
+        })
+        .unwrap();
+    assert_eq!(done["cancelled"], true, "{done}");
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(
+        steps[0].starts_with("Looking for music: 1 folder, 0 music files, "),
+        "{steps:?}"
+    );
+    assert_eq!(f.ok("tracks", json!({}))["total"], 1);
+    assert_eq!(f.ok("scan", json!({"folders": [f.path("big")]}))["read"], 1);
+}
+
+fn many(f: &Fixture, n: u32) {
+    for i in 0..n {
+        wav(
+            &f.path(&format!("music/{}/{i}.wav", i % 2)),
+            61,
+            120.0 + f64::from(i),
+            i,
+        );
+    }
+    f.ok("scan", json!({"folders": [f.path("music")]}));
+}
+
+#[test]
+fn rows_arrive_as_they_are_analysed_and_carry_a_waveform() {
+    let f = Fixture::new();
+    many(&f, 3);
+    assert!(f.ok("tracks", json!({}))["rows"][0]["wave"].is_null());
+    let mut rows = Vec::new();
+    let done = f
+        .app
+        .dispatch("analyze", json!({}), &mut |p| rows.extend(p.row))
+        .unwrap();
+    assert_eq!(done["done"], 3, "{done}");
+    assert_eq!(rows.len(), 3);
+    let table = f.ok("tracks", json!({}));
+    for row in table["rows"].as_array().unwrap() {
+        assert_eq!(row["wave"].as_str().unwrap().len(), 2400);
+        let live = rows.iter().find(|r| r["id"] == row["id"]).unwrap();
+        assert_eq!(live["bpm"], row["bpm"]);
+        assert_eq!(live["wave"], row["wave"]);
+    }
+    let db = f.path("DJ/.dj-organizer/library.db");
+    let db = dj_organizer_core::rusqlite::Connection::open(db).unwrap();
+    let measured: i64 = db
+        .query_row(
+            "SELECT count(*) FROM waveforms WHERE lufs BETWEEN -60 AND 0 AND peak_db BETWEEN -20 AND 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(measured, 3);
+    // The last one sent has the rank among all of them, as the table does.
+    let last = rows.last().unwrap();
+    let same = table["rows"].as_array().unwrap();
+    let in_table = same.iter().find(|r| r["id"] == last["id"]).unwrap();
+    assert_eq!(last["energy"], in_table["energy"]);
+    assert_eq!(f.ok("analysis_choices", Value::Null)["new"], 0);
+}
+
+#[test]
+fn an_expected_range_and_one_folder_can_be_chosen() {
+    let f = Fixture::new();
+    wav(&f.path("music/fast/a.wav"), 61, 155.0, 1);
+    wav(&f.path("music/fast/more/b.wav"), 61, 128.0, 2);
+    wav(&f.path("music/slow/c.wav"), 61, 128.0, 3);
+    f.ok("scan", json!({"folders": [f.path("music")]}));
+    let choices = f.ok("analysis_choices", Value::Null);
+    assert_eq!(choices["new"], 3);
+    let folders = choices["folders"].as_array().unwrap();
+    assert_eq!(folders.len(), 3, "{choices}");
+    let fast = &folders[0];
+    assert_eq!(
+        (
+            fast["path"].as_str(),
+            fast["new"].as_u64(),
+            fast["all"].as_u64()
+        ),
+        (f.path("music/fast").to_str(), Some(2), Some(2))
+    );
+    f.refused("analyze", json!({"from": 145}));
+    let why = f.refused("analyze", json!({"from": 165, "to": 145}));
+    assert!(why.contains("lower one first"), "{why}");
+    let done = f.ok(
+        "analyze",
+        json!({"folder": fast["id"], "from": 145, "to": 165}),
+    );
+    assert_eq!(done["total"], 2, "{done}");
+    let rows = f.ok("tracks", json!({"sort": "title"}))["rows"].clone();
+    assert!(
+        (rows[0]["bpm"].as_f64().unwrap() - 155.0).abs() < 1.0,
+        "{rows}"
+    );
+    assert!(
+        (rows[1]["bpm"].as_f64().unwrap() - 128.0).abs() < 1.0,
+        "{rows}"
+    );
+    let note = rows[1]["review"].as_str().unwrap();
+    assert!(note.contains("is outside the expected 145-165"), "{note}");
+    assert!(rows[2]["bpm"].is_null());
+    // One track again, without a range: the note goes.
+    f.ok("analyze", json!({"ids": [rows[1]["id"]]}));
+    let again = f.ok("tracks", json!({"sort": "title"}))["rows"][1].clone();
+    assert!(!again["review"].to_string().contains("expected"), "{again}");
+    let ids = f.ok("track_ids", json!({"sort": "title"}));
+    assert_eq!(ids.as_array().unwrap().len(), 3);
+    assert_eq!(ids[1], rows[1]["id"]);
+}
+
+#[test]
+fn a_library_without_waveforms_can_be_read_and_counts_them_as_new() {
+    let f = Fixture::new();
+    wav(&f.path("music/click.wav"), 61, 128.0, 1);
+    f.ok("scan", json!({"folders": [f.path("music")]}));
+    f.ok("analyze", json!({}));
+    let db = dj_organizer_core::rusqlite::Connection::open(f.path("DJ/.dj-organizer/library.db"));
+    db.unwrap().execute("DROP TABLE waveforms", []).unwrap();
+    assert!(f.ok("tracks", json!({}))["rows"][0]["wave"].is_null());
+    assert_eq!(f.ok("analysis_choices", Value::Null)["new"], 1);
+    assert_eq!(f.ok("analyze", json!({}))["done"], 1);
+}
+
+#[test]
+fn analyses_queue_up_and_jobs_that_move_files_wait() {
+    let f = Fixture::new();
+    many(&f, 3);
+    let ids = f.ok("track_ids", json!({}));
+    let mut seen = 0;
+    let done = f
+        .app
+        .dispatch("analyze", json!({"ids": [ids[0]]}), &mut |p| {
+            // The calls that bring a finished track.
+            if p.row.is_none() {
+                return;
+            }
+            seen += 1;
+            if seen > 1 {
+                return;
+            }
+            assert_eq!(p.waiting, 0);
+            let queued = f.ok("analyze", json!({"ids": [ids[1]]}));
+            assert_eq!(queued, json!({"queued": true, "waiting": 1}));
+            assert_eq!(f.ok("analyze", json!({"ids": [ids[2]]}))["waiting"], 2);
+            for (cmd, args) in [
+                ("duplicates", json!({})),
+                ("plan", json!({})),
+                ("undo", json!({"run": 1})),
+                ("purge", json!({"run": 1, "typed": "1"})),
+                ("import_playlists", json!({"folders": [f.path("music")]})),
+            ] {
+                let why = f.refused(cmd, args);
+                assert_eq!(
+                    why, "Analysing is still running. Wait for it to end.",
+                    "{cmd}"
+                );
+            }
+            // A scan and a correction run beside it.
+            assert_eq!(
+                f.ok("scan", json!({"folders": [f.path("music")]}))["found"],
+                3
+            );
+            f.ok("edit_track", json!({"id": ids[1], "key": "3B"}));
+        })
+        .unwrap();
+    assert_eq!((done["done"].as_i64(), seen), (Some(3), 3), "{done}");
+    assert_eq!(f.ok("analysis_choices", Value::Null)["new"], 0);
+    // The lock is given back.
+    f.ok("plan", json!({}));
+}
+
+#[test]
+fn cancel_empties_the_queue() {
+    let f = Fixture::new();
+    many(&f, 3);
+    let ids = f.ok("track_ids", json!({}));
+    let done = f
+        .app
+        .dispatch("analyze", json!({"ids": [ids[0]]}), &mut |p| {
+            if p.row.is_none() {
+                return;
+            }
+            f.ok("analyze", json!({"ids": [ids[1]]}));
+            f.ok("cancel", json!({"what": "analyze"}));
+        })
+        .unwrap();
+    assert_eq!(
+        (done["done"].as_i64(), done["cancelled"].as_bool()),
+        (Some(1), Some(true)),
+        "{done}"
+    );
+    assert_eq!(f.ok("analysis_choices", Value::Null)["new"], 2);
+    let next = f.ok("analyze", json!({}));
+    assert_eq!(
+        (next["done"].as_i64(), next["cancelled"].as_bool()),
+        (Some(2), Some(false))
+    );
+}
+
+#[test]
+fn a_new_master_folder_with_music_is_offered_for_a_scan() {
+    let f = Fixture::new();
+    wav(&f.path("full/one.wav"), 61, 140.0, 1);
+    fs::create_dir(f.path("none")).unwrap();
+    assert_eq!(
+        f.ok("set_home", json!({"path": f.path("none")}))["offer_scan"],
+        false
+    );
+    assert_eq!(
+        f.ok("set_home", json!({"path": f.path("full")}))["offer_scan"],
+        true
+    );
+    f.ok("scan", json!({"folders": [f.path("full")]}));
+    assert_eq!(
+        f.ok("set_home", json!({"path": f.path("full")}))["offer_scan"],
+        false
+    );
 }

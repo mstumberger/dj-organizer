@@ -110,7 +110,7 @@ function deck(name, index) {
       const tall = peak / 255 * (height - 6);
       c.fillStyle = '#8b95a7';
       c.fillRect(x, 6 + (height - 6 - tall) / 2, Math.max(1, width / columns.length), tall);
-      const low = tall * bass / 255;
+      const low = Math.min(tall, bass / 255 * (height - 6));
       c.fillStyle = '#ffb020';
       c.fillRect(x, 6 + (height - 6 - low) / 2, Math.max(1, width / columns.length), low);
     });
