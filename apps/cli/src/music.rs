@@ -1,0 +1,501 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use clap::{Args, Subcommand};
+use dj_organizer_analysis::{self as analysis, GridEdit, Range, Track, clean, eval};
+use dj_organizer_core::rusqlite::{Connection, params};
+use dj_organizer_core::{CamelotKey, Library, MasterLayout};
+use dj_organizer_setbuild::{Length, Options, Slot, build};
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Detect BPM, key, first downbeat and energy of the scanned files.
+    Analyze {
+        /// Also redo files that already have a result.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 80.0)]
+        bpm_min: f64,
+        #[arg(long, default_value_t = 200.0)]
+        bpm_max: f64,
+        #[arg(long, default_value_t = 12)]
+        threads: usize,
+        /// Files or folders; all of the library when none.
+        paths: Vec<PathBuf>,
+    },
+    /// List the tracks whose analysis needs a look.
+    Review(ReviewArgs),
+    /// Fix a track's beatgrid by hand; analyze keeps it.
+    Grid {
+        /// Id, path, or a part of the name.
+        track: String,
+        #[arg(long)]
+        bpm: Option<f64>,
+        /// Position of beat 1 of a bar, in ms.
+        #[arg(long)]
+        first_beat: Option<f64>,
+        #[arg(long, conflicts_with = "double")]
+        half: bool,
+        #[arg(long)]
+        double: bool,
+        /// Move the grid by this many ms.
+        #[arg(long, allow_hyphen_values = true)]
+        nudge: Option<f64>,
+    },
+    /// Set a track's key by hand, for example 8A; analyze keeps it.
+    Key { track: String, key: CamelotKey },
+    /// Build a set that rises in BPM and energy and stays in key.
+    BuildSet(SetArgs),
+    /// Compare the analysis with rekordbox's on a stick (reads only).
+    Eval {
+        stick: PathBuf,
+        #[arg(long, default_value_t = 12)]
+        threads: usize,
+        /// Write one line per track and engine to this file.
+        #[arg(long)]
+        details: Option<PathBuf>,
+    },
+}
+
+/// Without a flag every reason counts.
+#[derive(Args, Default)]
+#[group(skip)]
+pub struct ReviewArgs {
+    /// Only tracks with a note about the key.
+    #[arg(long)]
+    key: bool,
+    /// Only tracks with a note about the beatgrid.
+    #[arg(long)]
+    grid: bool,
+    /// Only tracks with a note about the tempo.
+    #[arg(long)]
+    bpm: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub struct SetArgs {
+    /// Take tracks from this playlist instead of the whole library.
+    #[arg(long)]
+    from: Option<String>,
+    #[arg(long, conflicts_with = "tracks", required_unless_present = "tracks")]
+    minutes: Option<f64>,
+    #[arg(long)]
+    tracks: Option<usize>,
+    #[arg(long)]
+    start_bpm: Option<f64>,
+    #[arg(long)]
+    end_bpm: Option<f64>,
+    /// Largest BPM rise between two tracks, in percent.
+    #[arg(long, default_value_t = 3.0)]
+    max_step: f64,
+    #[arg(long)]
+    first: Option<String>,
+    #[arg(long)]
+    last: Option<String>,
+    /// Keep a track at a position, as 3=name.
+    #[arg(long, value_name = "POS=TRACK")]
+    lock: Vec<String>,
+    /// Save the set as a playlist with this name.
+    #[arg(long)]
+    name: Option<String>,
+    /// The key changes with the tempo, as on a player without Master Tempo.
+    #[arg(long)]
+    no_master_tempo: bool,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Leave out tracks whose key the analysis is not sure of.
+    #[arg(long)]
+    trusted_keys: bool,
+}
+
+pub fn run(layout: &MasterLayout, command: Command) -> anyhow::Result<()> {
+    let open = || Library::open(&layout.database());
+    match command {
+        Command::Analyze {
+            all,
+            bpm_min,
+            bpm_max,
+            threads,
+            paths,
+        } => {
+            let range = Range {
+                min: bpm_min,
+                max: bpm_max,
+            }
+            .check()?;
+            analyze(open()?.conn(), all, range, threads, &paths)
+        }
+        Command::Review(args) => review(open()?.conn(), &args),
+        Command::Grid {
+            track,
+            bpm,
+            first_beat,
+            half,
+            double,
+            nudge,
+        } => {
+            let lib = open()?;
+            let track = analysis::resolve(lib.conn(), &track)?;
+            let edit = GridEdit {
+                bpm,
+                first_beat_ms: first_beat,
+                half,
+                double,
+                nudge_ms: nudge,
+            };
+            let (bpm, first) = analysis::edit_grid(lib.conn(), track.id, edit)?;
+            println!(
+                "{}: {bpm:.2} BPM, first beat at {first:.0} ms",
+                track.name()
+            );
+            Ok(())
+        }
+        Command::Key { track, key } => {
+            let lib = open()?;
+            let track = analysis::resolve(lib.conn(), &track)?;
+            analysis::set_key(lib.conn(), track.id, key)?;
+            println!("{}: key {key}", track.name());
+            Ok(())
+        }
+        Command::BuildSet(args) => build_set(open()?.conn_mut(), &args),
+        Command::Eval {
+            stick,
+            threads,
+            details,
+        } => evaluate(&stick, threads, details),
+    }
+}
+
+fn analyze(
+    conn: &Connection,
+    all: bool,
+    range: Range,
+    threads: usize,
+    paths: &[PathBuf],
+) -> anyhow::Result<()> {
+    let paths = paths
+        .iter()
+        .map(|p| p.canonicalize().or_else(|_| std::path::absolute(p)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (files, unmatched) = analysis::targets(conn, all, &paths)?;
+    for p in unmatched {
+        println!(
+            "not in the library (run scan first): {}",
+            clean(&p.to_string_lossy())
+        );
+    }
+    let total = files.len();
+    let (mut done, mut failed) = (0, 0);
+    // Each result is saved as it arrives, so an interrupted run keeps what it has.
+    analysis::analyze_many(files, range, threads, |number, id, path, result| {
+        let name = clean(&path.to_string_lossy());
+        match result {
+            Ok(both) => {
+                let found = analysis::combine(&both);
+                analysis::save(conn, id, &found)?;
+                done += 1;
+                println!(
+                    "{number}/{total} {:.2} BPM, {}: {name}",
+                    found.bpm.unwrap_or(0.0),
+                    found.key.map_or("no key".into(), |k| format!(
+                        "{k} ({:.0}% sure)",
+                        found.key_confidence.unwrap_or(0.0) * 100.0
+                    )),
+                );
+            }
+            Err(e) => {
+                failed += 1;
+                println!("{number}/{total} failed: {name}: {}", clean(&e.to_string()));
+            }
+        }
+        Ok(())
+    })?;
+    println!("{done} analysed, {failed} failed");
+    Ok(())
+}
+
+fn review(conn: &Connection, args: &ReviewArgs) -> anyhow::Result<()> {
+    let tracks = filtered_review(conn, args)?;
+    for t in &tracks {
+        println!(
+            "{} {}: {}",
+            t.id,
+            t.name(),
+            t.review_reason.as_deref().unwrap_or("")
+        );
+    }
+    println!("{} to check", tracks.len());
+    Ok(())
+}
+
+fn filtered_review(conn: &Connection, args: &ReviewArgs) -> anyhow::Result<Vec<Track>> {
+    let kinds: Vec<&str> = [(args.key, "key:"), (args.grid, "grid:"), (args.bpm, "bpm:")]
+        .iter()
+        .filter_map(|&(on, kind)| on.then_some(kind))
+        .collect();
+    let mut tracks = analysis::review_list(conn)?;
+    if !kinds.is_empty() {
+        tracks.retain(|t| {
+            t.review_reason.as_deref().is_some_and(|r| {
+                r.split("; ")
+                    .any(|part| kinds.iter().any(|k| part.starts_with(k)))
+            })
+        });
+    }
+    Ok(tracks)
+}
+
+fn build_set(conn: &mut Connection, args: &SetArgs) -> anyhow::Result<()> {
+    let mut tracks = analysis::load_tracks(conn, args.from.as_deref())?;
+    if args.trusted_keys {
+        let all = tracks.len();
+        tracks.retain(Track::trusted_key);
+        println!(
+            "{} tracks without a sure key are left out",
+            all - tracks.len()
+        );
+    }
+    let pool: Vec<dj_organizer_setbuild::Track> = tracks
+        .iter()
+        .filter_map(|t| {
+            Some(dj_organizer_setbuild::Track {
+                id: t.id,
+                artist: t.artist.clone(),
+                bpm: t.bpm?,
+                key: t.key?,
+                energy: t.energy.unwrap_or(0.0),
+                duration_s: t.duration_s.unwrap_or(300.0),
+            })
+        })
+        .collect();
+    if pool.len() < tracks.len() {
+        println!(
+            "{} tracks have no BPM or key and are left out",
+            tracks.len() - pool.len()
+        );
+    }
+    let id = |spec: &str| analysis::resolve(conn, spec).map(|t| t.id);
+    let mut locks = BTreeMap::new();
+    for lock in &args.lock {
+        let parsed = lock
+            .split_once('=')
+            .and_then(|(p, t)| Some((p.parse::<usize>().ok()?, t)));
+        let Some((position, spec)) = parsed else {
+            anyhow::bail!("--lock takes POS=TRACK, for example 3=12");
+        };
+        if locks.insert(position, id(spec)?).is_some() {
+            anyhow::bail!("position {position} is locked twice");
+        }
+    }
+    let options = Options {
+        length: match args.tracks {
+            Some(n) => Length::Tracks(n),
+            None => Length::Minutes(args.minutes.unwrap_or(0.0)),
+        },
+        start_bpm: args.start_bpm,
+        end_bpm: args.end_bpm,
+        max_step: args.max_step,
+        first: args.first.as_deref().map(id).transpose()?,
+        last: args.last.as_deref().map(id).transpose()?,
+        locks,
+        master_tempo: !args.no_master_tempo,
+        seed: args.seed,
+    };
+    let set = build(&pool, &options)?;
+    print_set(&set, &tracks);
+    if let Some(name) = &args.name {
+        save_playlist(conn, name, &set)?;
+        println!("saved as playlist {}", clean(name));
+    }
+    Ok(())
+}
+
+fn print_set(set: &[Slot], tracks: &[Track]) {
+    let mut seconds = 0.0;
+    for (i, slot) in set.iter().enumerate() {
+        let Some(t) = tracks.iter().find(|t| t.id == slot.id) else {
+            continue;
+        };
+        seconds += t.duration_s.unwrap_or(300.0);
+        let mark = if t.trusted_key() { "" } else { "?" };
+        let check = t
+            .review_reason
+            .as_ref()
+            .map_or(String::new(), |r| format!("  (check {r})"));
+        println!(
+            "{:>3}. {:<4} {:.2} BPM  energy {:>2}  {}{check}",
+            i + 1,
+            format!("{}{mark}", slot.key),
+            slot.bpm,
+            slot.energy,
+            t.name()
+        );
+        if !slot.reason.is_empty() {
+            println!("       {}", slot.reason);
+        }
+    }
+    println!(
+        "{} tracks, {:.0} minutes of audio (mix overlaps not counted)",
+        set.len(),
+        seconds / 60.0
+    );
+    let unsure = unsure_keys(set, tracks);
+    if unsure > 0 {
+        println!("{unsure} of the keys are not sure (marked ?), check them by ear");
+    }
+}
+
+fn unsure_keys(set: &[Slot], tracks: &[Track]) -> usize {
+    set.iter()
+        .filter(|s| tracks.iter().any(|t| t.id == s.id && !t.trusted_key()))
+        .count()
+}
+
+/// An existing playlist is never overwritten.
+fn save_playlist(conn: &mut Connection, name: &str, set: &[Slot]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.trim().is_empty() && !name.chars().any(char::is_control),
+        "the playlist name must be text"
+    );
+    let tx = conn.transaction()?;
+    let added = tx.execute("INSERT OR IGNORE INTO playlists(name) VALUES (?1)", [name])?;
+    anyhow::ensure!(added == 1, "a playlist named {name} already exists");
+    let playlist = tx.last_insert_rowid();
+    for (position, slot) in set.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO playlist_items(playlist_id, position, file_id) VALUES (?1, ?2, ?3)",
+            params![playlist, position as i64, slot.id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn evaluate(
+    stick: &std::path::Path,
+    threads: usize,
+    details: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    if let Some(path) = &details {
+        anyhow::ensure!(
+            !std::path::absolute(path)?.starts_with(std::path::absolute(stick)?),
+            "--details must not be on the stick"
+        );
+    }
+    let start = std::time::Instant::now();
+    let run = eval::run(stick, Range::default(), threads.max(1))?;
+    for (path, error) in &run.failed {
+        println!("failed: {}: {}", clean(path), clean(error));
+    }
+    println!(
+        "{} tracks analysed, {} failed, {:.0} s",
+        run.rows.len(),
+        run.failed.len(),
+        start.elapsed().as_secs_f64()
+    );
+    for (title, parts) in [
+        ("all", 0..2),
+        ("half A (tuning)", 0..1),
+        ("half B (report)", 1..2),
+    ] {
+        let rows: Vec<_> = run
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| parts.contains(&(i % 2)))
+            .map(|(_, r)| r)
+            .collect();
+        let scores: Vec<_> = eval::NAMES
+            .iter()
+            .enumerate()
+            .map(|(e, n)| (*n, eval::score(rows.iter().copied(), e)))
+            .collect();
+        println!(
+            "\n## {title}, {} tracks\n\n{}",
+            rows.len(),
+            eval::table(&scores)
+        );
+        println!(
+            "{}\n{}",
+            eval::key_table(&rows),
+            eval::confidence_table(&rows)
+        );
+    }
+    if let Some(path) = details {
+        std::fs::write(path, eval::details(&run.rows))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_built_set_is_saved_once() {
+        let mut lib = Library::open_in_memory().unwrap();
+        for (id, bpm, key) in [(1, 140.0, "8A"), (2, 141.0, "9A"), (3, 142.0, "10A")] {
+            lib.conn()
+                .execute(
+                    "INSERT INTO files(id, path, size, mtime_ns) VALUES (?1, ?2, 1, 1)",
+                    params![id, format!("/m/{id}.mp3").into_bytes()],
+                )
+                .unwrap();
+            lib.conn()
+                .execute(
+                    "INSERT INTO analysis(file_id, bpm, key, energy, engine) VALUES (?1, ?2, ?3, ?1, 'test')",
+                    params![id, bpm, key],
+                )
+                .unwrap();
+        }
+        let args = SetArgs {
+            from: None,
+            minutes: None,
+            tracks: Some(3),
+            start_bpm: None,
+            end_bpm: None,
+            max_step: 3.0,
+            first: Some("1".into()),
+            last: None,
+            lock: vec!["3=/m/3.mp3".into()],
+            name: Some("night".into()),
+            no_master_tempo: false,
+            seed: 0,
+            trusted_keys: false,
+        };
+        build_set(lib.conn_mut(), &args).unwrap();
+        let ids: Vec<i64> = analysis::load_tracks(lib.conn(), Some("night"))
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(build_set(lib.conn_mut(), &args).is_err(), "name taken");
+
+        lib.conn()
+            .execute(
+                "UPDATE analysis SET key_source = 'detected', engine = ?1, key_confidence = IIF(file_id < 3, 0.9, 0.1),
+                     review_reason = IIF(file_id < 3, NULL, 'grid: x; key: only 10% sure')",
+                [analysis::ENGINE],
+            )
+            .unwrap();
+        let trusted = SetArgs {
+            trusted_keys: true,
+            name: None,
+            lock: Vec::new(),
+            ..args
+        };
+        let error = build_set(lib.conn_mut(), &trusted).unwrap_err();
+        assert!(error.to_string().contains("only 2"), "{error}");
+        let count = |key, grid, bpm| {
+            filtered_review(lib.conn(), &ReviewArgs { key, grid, bpm })
+                .unwrap()
+                .len()
+        };
+        assert_eq!(count(false, false, false), 1);
+        assert_eq!(count(true, false, false), 1);
+        assert_eq!(count(false, true, false), 1);
+        assert_eq!(count(false, false, true), 0);
+    }
+}

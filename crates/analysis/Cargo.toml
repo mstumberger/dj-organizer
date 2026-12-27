@@ -1,0 +1,29 @@
+[package]
+name = "dj-organizer-analysis"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dj-organizer-core.workspace = true
+# Key tags (MIT OR Apache-2.0).
+lofty.workspace = true
+rayon.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+# Primary detector and the decoder for both (MIT OR Apache-2.0; decodes with symphonia, MPL-2.0).
+stratum-dsp = { version = "2.2", features = ["decode"] }
+# Spectra for the key detector (MIT); already used by the two engines.
+realfft = "3.5"
+# Second opinion (MIT). Its own decoder is off: both get the same samples.
+beatgrid = { version = "0.1", default-features = false }
+# Reading rekordbox exports for `eval` (MPL-2.0), with the two crates its API needs (MIT OR Apache-2.0).
+rekordcrate = { version = "0.4", default-features = false }
+binrw = "0.15"
+fallible-iterator = "0.3"
+
+[dev-dependencies]
+tempfile.workspace = true

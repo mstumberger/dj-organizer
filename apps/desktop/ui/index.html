@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dj-organizer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <a class="skip" href="#view">Skip to content</a>
+  <nav aria-label="Screens">
+    <div class="brand">dj-organizer</div>
+    <ol id="tabs"></ol>
+    <button id="home" type="button" class="home"></button>
+  </nav>
+  <main>
+    <div id="job" class="job" hidden>
+      <span id="job-text" role="status"></span>
+      <progress id="job-bar" aria-label="Progress"></progress>
+      <button id="job-cancel" type="button">Cancel</button>
+    </div>
+    <div id="messages" aria-live="polite"></div>
+    <section id="view" tabindex="-1"></section>
+    <section id="decks" aria-label="Preview"></section>
+  </main>
+</body>
+</html>

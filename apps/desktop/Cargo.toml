@@ -1,0 +1,29 @@
+[package]
+name = "dj-organizer-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dj-organizer-core.workspace = true
+dj-organizer-scan.workspace = true
+dj-organizer-dedupe.workspace = true
+dj-organizer-analysis.workspace = true
+dj-organizer-setbuild.workspace = true
+dj-organizer-usb.workspace = true
+dj-organizer-export.workspace = true
+dj-organizer-player.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The window (MIT OR Apache-2.0). custom-protocol: the pages are built in, no dev server.
+tauri = { version = "2", features = ["custom-protocol"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tempfile.workspace = true

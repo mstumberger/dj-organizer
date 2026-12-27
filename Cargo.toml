@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/cli", "apps/desktop"]
+default-members = ["crates/*", "apps/cli"]
+# bridge/ links dj-usb-tkit (AGPL, bundled SQLCipher), so it is a workspace of its own.
+exclude = ["bridge"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+dj-organizer-core = { path = "crates/core" }
+dj-organizer-scan = { path = "crates/scan" }
+dj-organizer-dedupe = { path = "crates/dedupe" }
+dj-organizer-analysis = { path = "crates/analysis" }
+dj-organizer-setbuild = { path = "crates/setbuild" }
+dj-organizer-usb = { path = "crates/usb" }
+dj-organizer-export = { path = "crates/export" }
+dj-organizer-player = { path = "crates/player" }
+anyhow = "1"
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive", "env"] }
+lofty = "0.26"
+rayon = "1.12"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Sound is made in real time, also in a debug build.
+[profile.dev.package.dj-organizer-player]
+opt-level = 2

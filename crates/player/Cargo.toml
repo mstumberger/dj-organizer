@@ -1,0 +1,21 @@
+[package]
+name = "dj-organizer-player"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Sound output (Apache-2.0).
+cpal = "0.18"
+# Wait-free queue between the window and the audio callback (MIT OR Apache-2.0).
+rtrb = "0.4"
+# The analyser's decoder, same version: positions of the beat grid count from its first sample (MPL-2.0).
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+
+[dev-dependencies]
+# Aborts when the audio callback allocates, also in a release build (BSD-1-Clause).
+assert_no_alloc = { version = "1.1", default-features = false }
+tempfile.workspace = true

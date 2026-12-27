@@ -1,0 +1,40 @@
+# dj-organizer
+
+One master folder without duplicate tracks, playlists as lists, sets that rise in BPM and energy and stay in key, and USB sticks for CDJs.
+
+## Build
+
+```bash
+cargo build --release -p dj-organizer -p dj-organizer-desktop
+(cd bridge && cargo build --release) && cp bridge/target/release/dj-organizer-cdj target/release/
+```
+
+`dj-organizer-desktop` is the window, `dj-organizer` the command line. `dj-organizer-cdj` writes the sticks and must be next to them.
+
+## Order of work
+
+The master folder is `--home`, or `DJ_ORGANIZER_HOME`, or `/mnt/wd2tb/DJ`. It must exist.
+
+| Step | Command | Changes music files |
+|---|---|---|
+| Record the music | `dj-organizer scan <folder>` | no |
+| See the copies | `dj-organizer dups --fingerprint --html report.html` | no |
+| Turn folders into playlists | `dj-organizer playlists import <folder>` | no |
+| Show the plan | `dj-organizer organize` | no |
+| Tidy up | `dj-organizer organize --apply` | moves, with `dj-organizer undo <run>` |
+| BPM, key, grid | `dj-organizer analyze`, then `dj-organizer review` | no |
+| Build a set | `dj-organizer build-set --minutes 60 --name Friday` | no |
+| Copy to a stick | `dj-organizer export Friday --to <mount>` | writes to the stick |
+| Unplug a stick safely | `dj-organizer eject /dev/sdx` | no |
+
+Before the first `organize --apply`, back up the music and the rekordbox library: moving files breaks the paths in rekordbox.
+Only `purge` deletes music. Only `format` erases a drive, after you type its name.
+
+In the window, A and B at a track load it on one of two decks, and Preview mix plays how the tracks of a set or playlist go into
+each other. Playing never changes a file. A track takes 10 MB of memory a minute; of a very long one only the first 20 minutes or so are loaded.
+
+Keys come from dj-organizer's own analysis of the audio, unless you set one yourself. A key marked with `?` is one the analysis is not sure of: check it by ear. Keys in file tags are never used, only mentioned under `dj-organizer review`.
+
+## Licence
+
+`bridge/` is AGPL-3.0-or-later, because it links dj-usb-tkit. It runs as a separate program.
