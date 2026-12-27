@@ -24,11 +24,75 @@ use dj_organizer_core::{
 
 pub use fingerprint::fingerprint;
 pub use tags::Tags;
-pub use walk::is_audio;
+pub use walk::{holds_audio, is_audio};
 
 use files::{Mounts, bytes_path, path_bytes};
 use pipeline::{FileRef, by_drive};
-use walk::{Found, folder_skip, walk};
+use walk::{Found, folder_skip, in_tool_folder, walk};
+
+/// The walk tells where it is at most this often.
+const TELL_EVERY: Duration = Duration::from_millis(250);
+
+/// Where a scan is.
+#[derive(Debug, Clone, Copy)]
+pub enum Progress<'a> {
+    /// Going through the folders; nothing is written yet.
+    Looking {
+        folders: usize,
+        music: usize,
+        current: &'a Path,
+    },
+    Reading {
+        done: usize,
+        total: usize,
+    },
+}
+
+impl Progress<'_> {
+    /// One line for the user. `folder` is the current folder, made safe to show.
+    pub fn line(&self, folder: &str) -> String {
+        match *self {
+            Self::Looking { folders, music, .. } => format!(
+                "Looking for music: {} {}, {} music {}, {folder}",
+                thousands(folders),
+                if folders == 1 { "folder" } else { "folders" },
+                thousands(music),
+                if music == 1 { "file" } else { "files" },
+            ),
+            Self::Reading { done, total } => format!("Reading tags: {done} of {total}"),
+        }
+    }
+}
+
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What the walk has seen so far, told now and then.
+struct Looking {
+    folders: usize,
+    music: usize,
+    current: PathBuf,
+    told: Option<Instant>,
+}
+
+impl Looking {
+    fn tell(&self, progress: &mut dyn FnMut(Progress)) {
+        progress(Progress::Looking {
+            folders: self.folders,
+            music: self.music,
+            current: &self.current,
+        });
+    }
+}
 
 /// Shorter files are samples, jingles and effects.
 pub const MIN_DURATION_MS: i64 = 60_000;
@@ -65,7 +129,7 @@ pub struct ScanOptions<'a> {
     /// Folders never entered.
     pub excluded: Vec<PathBuf>,
     pub mounts: Mounts,
-    pub progress: &'a mut dyn FnMut(usize, usize),
+    pub progress: &'a mut dyn FnMut(Progress),
 }
 
 struct Known {
@@ -97,6 +161,12 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], opt: ScanOptions) -> anyhow::R
     let known = load_known(lib.conn())?;
 
     let mut walks = Vec::new();
+    let mut looking = Looking {
+        folders: 0,
+        music: 0,
+        current: PathBuf::new(),
+        told: None,
+    };
     for root in roots {
         match root.canonicalize() {
             Ok(r) if opt.excluded.iter().any(|x| r.starts_with(x)) => {
@@ -105,12 +175,32 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], opt: ScanOptions) -> anyhow::R
                     root.display()
                 ))
             }
-            Ok(r) if r.is_dir() => walks.push((walk(&r, &opt.excluded), r)),
+            Ok(r) if r.is_dir() => {
+                let w = walk(&r, &opt.excluded, &mut |entry, music| {
+                    let folder = entry.file_type().is_dir();
+                    looking.folders += usize::from(folder);
+                    looking.music += usize::from(music);
+                    if looking.told.is_none_or(|t| t.elapsed() >= TELL_EVERY) {
+                        looking.current = if folder {
+                            entry.path().to_owned()
+                        } else {
+                            entry.path().parent().unwrap_or(&r).to_owned()
+                        };
+                        looking.tell(opt.progress);
+                        looking.told = Some(Instant::now());
+                    }
+                });
+                walks.push((w, r));
+            }
             Ok(_) => report
                 .warnings
                 .push(format!("{}: not a folder", root.display())),
             Err(e) => report.warnings.push(format!("{}: {e}", root.display())),
         }
+    }
+    // The final numbers.
+    if looking.told.is_some() {
+        looking.tell(opt.progress);
     }
     // With nested folders the innermost one decides what counts as "below".
     walks.sort_by_key(|(_, r)| std::cmp::Reverse(r.as_os_str().len()));
@@ -176,7 +266,7 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], opt: ScanOptions) -> anyhow::R
 
 /// Every audio file below `root`, and what could not be read.
 pub fn audio_files(root: &Path, excluded: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
-    let w = walk(root, excluded);
+    let w = walk(root, excluded, &mut |_, _| {});
     let errors = w.unreadable.iter();
     (
         w.files.into_iter().map(|f| f.path).collect(),
@@ -234,10 +324,11 @@ fn read_files(
     lib: &mut Library,
     jobs: Vec<Job>,
     mounts: &Mounts,
-    progress: &mut dyn FnMut(usize, usize),
+    progress: &mut dyn FnMut(Progress),
     report: &mut ScanReport,
 ) -> anyhow::Result<()> {
     let total = jobs.len();
+    progress(Progress::Reading { done: 0, total });
     let drives = by_drive(jobs, |j| &j.file.path);
     let (tx, rx) = mpsc::sync_channel::<(Job, Read)>(256);
     std::thread::scope(|scope| {
@@ -271,7 +362,10 @@ fn read_files(
                 }
                 tx.commit()?;
                 last = Instant::now();
-                progress(report.read, total);
+                progress(Progress::Reading {
+                    done: report.read,
+                    total,
+                });
             }
             if end {
                 return Ok(());
@@ -382,6 +476,10 @@ fn mark_missing(
         let gone: Vec<_> = known
             .iter()
             .filter(|(p, k)| k.present && p.starts_with(root) && !seen.contains(*p))
+            // Recorded by an earlier scan, in a folder this one does not enter.
+            .filter(|(p, _)| {
+                !(p.strip_prefix(root).is_ok_and(in_tool_folder) && p.symlink_metadata().is_ok())
+            })
             .collect();
         if gone.is_empty() {
             continue;
