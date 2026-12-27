@@ -8,6 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The waveform, shared with the analysis.
+dj-organizer-core.workspace = true
 # Sound output (Apache-2.0).
 cpal = "0.18"
 # Wait-free queue between the window and the audio callback (MIT OR Apache-2.0).

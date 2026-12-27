@@ -4,11 +4,13 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use dj_organizer_core::CamelotKey;
-use dj_organizer_core::rusqlite::{Connection, OptionalExtension, params};
+use dj_organizer_core::rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use dj_organizer_core::{CamelotKey, wave::Column};
 
 use crate::keys::KeySource;
-use crate::{AnalysisError, Both};
+use crate::{AnalysisError, Both, Expected, Loudness, WAVE_BYTES};
 
 /// Stored with every row; raise the last number when stored values change meaning.
 pub const ENGINE: &str = "stratum-dsp 2.2 + beatgrid 0.1, dj-organizer 2";
@@ -32,10 +34,33 @@ pub struct Analysis {
     pub energy: f64,
     /// Parts start with "bpm:", "grid:" or "key:", joined by "; ".
     pub review_reason: Option<String>,
+    pub wave: Vec<Column>,
+    pub loudness: Loudness,
+}
+
+/// The small waveforms, with the loudness (LUFS) and true peak (dBTP) of the file, in a table of
+/// their own: a library without it still reads.
+pub fn prepare(conn: &Connection) -> dj_organizer_core::rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS waveforms (
+            file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+            columns BLOB NOT NULL,
+            lufs    REAL,
+            peak_db REAL
+        );",
+    )
+}
+
+pub fn has_waveforms(conn: &Connection) -> dj_organizer_core::rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'waveforms')",
+        [],
+        |r| r.get(0),
+    )
 }
 
 /// Picks the values to store and notes what needs a look.
-pub fn combine(both: &Both) -> Analysis {
+pub fn combine(both: &Both, expected: Expected) -> Analysis {
     // Tempo and grid from beatgrid, checked against stratum-dsp.
     let (a, b) = (&both.beatgrid, &both.stratum);
     let mut reasons = Vec::new();
@@ -47,6 +72,7 @@ pub fn combine(both: &Both) -> Analysis {
             a.bpm, b.bpm
         ));
     }
+    reasons.extend(expected.note(a.bpm));
     match (a.first_beat_ms, b.first_beat_ms) {
         (None, _) => reasons.push("grid: no first beat found".to_string()),
         (Some(x), Some(y)) if a.bpm > 0.0 => {
@@ -69,6 +95,8 @@ pub fn combine(both: &Both) -> Analysis {
         first_beat_ms: grid.first_beat_ms,
         energy: both.energy,
         review_reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+        wave: both.wave.clone(),
+        loudness: both.loudness,
     }
 }
 
@@ -111,7 +139,10 @@ fn unsettled(reason: Option<&str>, grid_manual: bool, key_manual: bool) -> Optio
 
 /// Stores a result. Values the user set by hand stay.
 pub fn save(conn: &Connection, file_id: i64, a: &Analysis) -> Result<(), AnalysisError> {
-    let (grid_manual, key_manual) = conn
+    prepare(conn)?;
+    // All of it or nothing, and no edit by hand in between.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let (grid_manual, key_manual) = tx
         .query_row(
             "SELECT grid_manual, key_manual FROM analysis WHERE file_id = ?1",
             [file_id],
@@ -119,7 +150,16 @@ pub fn save(conn: &Connection, file_id: i64, a: &Analysis) -> Result<(), Analysi
         )
         .optional()?
         .unwrap_or((false, false));
-    conn.execute(
+    tx.execute(
+        "INSERT OR REPLACE INTO waveforms(file_id, columns, lufs, peak_db) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            file_id,
+            a.wave.as_flattened(),
+            a.loudness.lufs,
+            a.loudness.peak_db
+        ],
+    )?;
+    tx.execute(
         "INSERT INTO analysis(file_id, bpm, bpm_confidence, key, key_confidence, key_source, first_beat_ms, energy, engine, review_reason)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(file_id) DO UPDATE SET
@@ -143,6 +183,7 @@ pub fn save(conn: &Connection, file_id: i64, a: &Analysis) -> Result<(), Analysi
             unsettled(a.review_reason.as_deref(), grid_manual, key_manual),
         ],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -154,37 +195,46 @@ fn path_of(bytes: Vec<u8>) -> PathBuf {
 pub type Files = Vec<(i64, PathBuf)>;
 
 /// Files to analyse. `paths` (files or folders) restrict the choice; without `all`, files that
-/// already have a result from this engine are left out. Also returns the paths that match nothing.
+/// already have a result from this engine and a waveform are left out. Also returns the paths that
+/// match nothing. Reads only.
 pub fn targets(
     conn: &Connection,
     all: bool,
     paths: &[PathBuf],
 ) -> Result<(Files, Vec<PathBuf>), AnalysisError> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.path, a.engine FROM files f LEFT JOIN analysis a ON a.file_id = f.id
+    let drawn = if has_waveforms(conn)? {
+        format!(
+            "EXISTS(SELECT 1 FROM waveforms w WHERE w.file_id = f.id AND length(w.columns) = {WAVE_BYTES})"
+        )
+    } else {
+        "0".to_owned()
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.id, f.path, a.engine, {drawn} FROM files f LEFT JOIN analysis a ON a.file_id = f.id
          WHERE f.state = 'present' AND f.skip_reason IS NULL ORDER BY f.path",
-    )?;
+    ))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 path_of(r.get(1)?),
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, bool>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let unmatched = paths
         .iter()
-        .filter(|p| !rows.iter().any(|(_, path, _)| path.starts_with(p)))
+        .filter(|p| !rows.iter().any(|(_, path, ..)| path.starts_with(p)))
         .cloned()
         .collect();
     let chosen = rows
         .into_iter()
-        .filter(|(_, path, engine)| {
+        .filter(|(_, path, engine, drawn)| {
             (paths.is_empty() || paths.iter().any(|p| path.starts_with(p)))
-                && (all || engine.as_deref() != Some(ENGINE))
+                && (all || engine.as_deref() != Some(ENGINE) || !drawn)
         })
-        .map(|(id, path, _)| (id, path))
+        .map(|(id, path, ..)| (id, path))
         .collect();
     Ok((chosen, unmatched))
 }
@@ -450,6 +500,64 @@ mod tests {
         lib
     }
 
+    #[test]
+    fn a_track_without_a_waveform_counts_as_new() {
+        let lib = library();
+        let new = || targets(lib.conn(), false, &[]).unwrap().0;
+        let all = new().len();
+        let id = new()[0].0;
+        assert!(!has_waveforms(lib.conn()).unwrap());
+        save(lib.conn(), id, &result(140.0, "8A")).unwrap();
+        assert_eq!(new().len(), all - 1);
+        let stored: (Option<f64>, Option<f64>) = lib
+            .conn()
+            .query_row("SELECT lufs, peak_db FROM waveforms", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(stored, (Some(-9.5), None));
+        // A blob of another format is no waveform.
+        lib.conn()
+            .execute("UPDATE waveforms SET columns = x'0102'", [])
+            .unwrap();
+        assert_eq!(new().len(), all);
+        // Analysed by a version that stored none.
+        lib.conn().execute("DELETE FROM waveforms", []).unwrap();
+        assert_eq!(new().len(), all);
+        lib.conn().execute("DROP TABLE waveforms", []).unwrap();
+        assert_eq!(new().len(), all);
+    }
+
+    #[test]
+    fn a_tempo_outside_the_expected_range_is_noted_and_kept() {
+        let found = Estimate {
+            bpm: 128.0,
+            first_beat_ms: Some(0.0),
+            ..Estimate::default()
+        };
+        let both = Both {
+            stratum: found.clone(),
+            beatgrid: found,
+            key: Some(("8A".parse().unwrap(), 0.9)),
+            energy: 0.5,
+            tag_key: None,
+            wave: vec![[1, 2, 3, 4]],
+            loudness: Loudness {
+                lufs: Some(-9.0),
+                peak_db: Some(0.5),
+            },
+        };
+        let a = combine(&both, Expected::new(145.0, 165.0).unwrap());
+        assert_eq!(a.bpm, Some(128.0));
+        assert_eq!(
+            a.review_reason.as_deref(),
+            Some("bpm: 128.0 is outside the expected 145-165")
+        );
+        assert_eq!(a.wave, [[1, 2, 3, 4]]);
+        assert_eq!(a.loudness, both.loudness);
+        assert_eq!(combine(&both, Expected::default()).review_reason, None);
+    }
+
     fn result(bpm: f64, key: &str) -> Analysis {
         Analysis {
             bpm: Some(bpm),
@@ -459,6 +567,11 @@ mod tests {
             first_beat_ms: Some(10.0),
             energy: 0.5,
             review_reason: Some("bpm: x; key: y".into()),
+            wave: vec![[200, 100, 50, 25]; crate::WAVE_COLUMNS],
+            loudness: Loudness {
+                lufs: Some(-9.5),
+                peak_db: None,
+            },
         }
     }
 
@@ -594,9 +707,11 @@ mod tests {
             key: Some(("9A".parse().unwrap(), 0.8)),
             energy: 0.5,
             tag_key: "4A".parse().ok(),
+            wave: Vec::new(),
+            loudness: Loudness::default(),
         };
         // Neither the tag nor the other engines have a say in the key.
-        let sure = combine(&both(e(140.0, "8A"), e(140.0, "2B")));
+        let sure = combine(&both(e(140.0, "8A"), e(140.0, "2B")), Expected::default());
         assert_eq!(sure.review_reason, None);
         assert_eq!(
             (sure.key, sure.key_confidence),
@@ -604,7 +719,7 @@ mod tests {
         );
         let mut unsure = both(e(140.0, "8A"), e(140.0, "9A"));
         unsure.key = Some(("9A".parse().unwrap(), 0.23));
-        let found = combine(&unsure);
+        let found = combine(&unsure, Expected::default());
         assert_eq!(found.key, "9A".parse().ok());
         assert_eq!(
             found.review_reason.as_deref(),
@@ -612,22 +727,24 @@ mod tests {
         );
         unsure.tag_key = found.key;
         assert_eq!(
-            combine(&unsure).review_reason.as_deref(),
+            combine(&unsure, Expected::default())
+                .review_reason
+                .as_deref(),
             Some("key: only 23% sure")
         );
         let mut shifted = e(140.0, "8A");
         shifted.first_beat_ms = Some(1.0 + 200.0);
-        let r = combine(&both(e(140.0, "8A"), shifted))
+        let r = combine(&both(e(140.0, "8A"), shifted), Expected::default())
             .review_reason
             .unwrap();
         assert!(r.starts_with("grid:"), "{r}");
-        let r = combine(&both(e(140.0, "8A"), e(93.3, "8A")))
+        let r = combine(&both(e(140.0, "8A"), e(93.3, "8A")), Expected::default())
             .review_reason
             .unwrap();
         assert!(r.starts_with("bpm: engines"), "{r}");
         let mut silent = both(Estimate::default(), Estimate::default());
         (silent.key, silent.tag_key) = (None, None);
-        let none = combine(&silent);
+        let none = combine(&silent, Expected::default());
         assert_eq!((none.bpm, none.key), (None, None));
         let r = none.review_reason.unwrap();
         assert!(r.contains("grid:") && r.contains("key: none"), "{r}");

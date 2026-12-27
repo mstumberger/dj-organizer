@@ -3,6 +3,7 @@
 mod db;
 mod key;
 mod layout;
+pub mod wave;
 
 pub use db::{Library, SCHEMA_VERSION};
 pub use key::{CamelotKey, KeyParseError, Mode};

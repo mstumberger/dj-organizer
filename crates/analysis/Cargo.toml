@@ -14,6 +14,9 @@ lofty.workspace = true
 rayon.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+# Loudness and true peak need both channels; stratum-dsp's decoder only gives a mono mix. The same
+# version as it and the player use (MPL-2.0).
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 # Primary detector and the decoder for both (MIT OR Apache-2.0; decodes with symphonia, MPL-2.0).
 stratum-dsp = { version = "2.2", features = ["decode"] }
 # Spectra for the key detector (MIT); already used by the two engines.
