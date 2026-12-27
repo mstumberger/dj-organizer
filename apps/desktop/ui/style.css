@@ -194,6 +194,7 @@ dialog input[type=text], dialog input[type=search] { width: 100%; }
 
 #decks { flex: none; background: var(--panel); border-top: 1px solid var(--line); font-size: 14px; }
 .decks-head { display: flex; align-items: center; gap: 0.5rem; padding: 0.25rem 0.8rem; min-height: 2.3rem; }
+.decks-head h2 { margin: 0; font-size: 1rem; }
 .decks-head button { padding: 0.1rem 0.6rem; }
 .decks-head .status { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
 .decks-body { display: grid; grid-template-columns: minmax(0, 1fr) 9rem minmax(0, 1fr); gap: 0.8rem; padding: 0 0.8rem 0.5rem; }

@@ -22,6 +22,10 @@ serde_json.workspace = true
 # The window (MIT OR Apache-2.0). custom-protocol: the pages are built in, no dev server.
 tauri = { version = "2", features = ["custom-protocol"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The page view that Tauri already uses here, to notice when its process dies.
+webkit2gtk = "3.1"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

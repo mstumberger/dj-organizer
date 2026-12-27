@@ -26,7 +26,58 @@ async fn api(
     })?
 }
 
+/// Starts the program again with the page drawn by the processor. WebKit takes these only from
+/// the environment. On a graphics card whose memory is full, for example with a language model,
+/// its page process crashes and the window freezes.
+#[cfg(target_os = "linux")]
+fn draw_without_graphics_card() {
+    use std::os::unix::process::CommandExt;
+
+    const DONE: &str = "DJ_ORGANIZER_DRAWING";
+    const MESA: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+    if std::env::var_os(DONE).is_some() {
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    let mut again = std::process::Command::new(program);
+    again
+        .args(std::env::args_os().skip(1))
+        .env(DONE, "processor")
+        .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+        .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+        .env("LIBGL_ALWAYS_SOFTWARE", "1");
+    if std::path::Path::new(MESA).exists() {
+        again.env("__EGL_VENDOR_LIBRARY_FILENAMES", MESA);
+    }
+    // Comes back only when it failed; then the window opens the usual way.
+    let error = again.exec();
+    eprintln!("The page is drawn by the graphics card: {error}");
+}
+
+/// Loads the page again when its process died. The library, the decks and a running job live in
+/// this process and go on. A page that keeps dying is left alone.
+#[cfg(target_os = "linux")]
+fn revive_page(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use webkit2gtk::WebViewExt;
+
+    window.with_webview(|page| {
+        let left = std::cell::Cell::new(3);
+        page.inner()
+            .connect_web_process_terminated(move |view, why| {
+                eprintln!("The page stopped ({why:?}).");
+                if left.get() > 0 {
+                    left.set(left.get() - 1);
+                    view.reload();
+                }
+            });
+    })
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    draw_without_graphics_card();
     tauri::Builder::default()
         .setup(|app| {
             app.manage(Arc::new(App::new(
@@ -34,6 +85,10 @@ fn main() {
                 Box::new(System),
                 Box::new(SoundCard),
             )));
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                revive_page(&window)?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![api])

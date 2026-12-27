@@ -30,7 +30,7 @@ The master folder is `--home`, or `DJ_ORGANIZER_HOME`, or `/mnt/wd2tb/DJ`. It mu
 Before the first `organize --apply`, back up the music and the rekordbox library: moving files breaks the paths in rekordbox.
 Only `purge` deletes music. Only `format` erases a drive, after you type its name.
 
-In the window, A and B at a track load it on one of two decks, and Preview mix plays how the tracks of a set or playlist go into
+The mixer is at the bottom of the window: A and B at a track load it on one of two decks, and Preview mix plays how the tracks of a set or playlist go into
 each other. Playing never changes a file. A track takes 10 MB of memory a minute; of a very long one only the first 20 minutes or so are loaded.
 
 Keys come from dj-organizer's own analysis of the audio, unless you set one yourself. A key marked with `?` is one the analysis is not sure of: check it by ear. Keys in file tags are never used, only mentioned under `dj-organizer review`.

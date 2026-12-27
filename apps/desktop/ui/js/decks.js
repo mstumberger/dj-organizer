@@ -5,7 +5,7 @@ import { h, keyChip, minutes } from './dom.js';
 
 const NAMES = ['A', 'B'];
 const box = document.getElementById('decks');
-let folded = true;
+let folded = false;
 let timer = null;
 let last = null;
 
@@ -190,15 +190,15 @@ const master = slider('Volume', { min: 0, max: 1, step: 0.01, rest: 0.8, text: p
 const cross = h('fieldset', { class: 'cross', 'aria-label': 'Crossfader' }, crossfader.el);
 const body = h('div', { id: 'decks-body', class: 'decks-body' },
   decks[0].el, h('div', { class: 'middle' }, cross, master.el), decks[1].el);
-box.append(h('div', { class: 'decks-head' }, fold, status, previous, next, stop), body);
+box.append(h('div', { class: 'decks-head' }, h('h2', {}, 'Mixer'), fold, status, previous, next, stop), body);
 
 function setFolded(yes) {
   folded = yes;
   body.hidden = yes;
-  fold.textContent = yes ? 'Preview: show' : 'Preview: hide';
+  fold.textContent = yes ? 'Show mixer' : 'Hide mixer';
   fold.setAttribute('aria-expanded', String(!yes));
 }
-setFolded(true);
+setFolded(folded);
 
 function mixText(mix) {
   const left = mix.skipped.length ? ` Left out: ${mix.skipped.map((s) => s.place).join(', ')}.` : '';
