@@ -3,4 +3,5 @@
 mod callback;
 mod common;
 mod decks;
+mod loops;
 mod mix;

@@ -191,3 +191,59 @@ fn best_start(
     }
     place(fine)
 }
+
+/// Seconds of the crossfade at the end of a loop.
+const SEAM: f64 = 0.005;
+
+/// A voice that can go round in a loop. The way back is a crossfade that ends exactly at the end of
+/// the loop, so that a kick at its start keeps its edge.
+#[derive(Clone, Copy)]
+pub struct Head {
+    pub voice: Voice,
+    /// What played up to the end of the loop, and how loud it still is.
+    leaving: Option<(Voice, f64)>,
+}
+
+impl Head {
+    pub fn new(voice: Voice) -> Self {
+        Self {
+            voice,
+            leaving: None,
+        }
+    }
+
+    /// `region` is the loop in track frames. Also says how many times its length was gone back.
+    pub fn next(
+        &mut self,
+        track: &Track,
+        kernel: &Kernel,
+        stretch: &mut Stretch,
+        tempo: f64,
+        region: Option<(f64, f64)>,
+    ) -> ([f32; 2], f64) {
+        let mut rounds = 0.0;
+        let mut fade = SEAM * f64::from(track.rate);
+        if let Some((start, end)) = region {
+            let length = end - start;
+            fade = fade.min(length / 4.0);
+            if self.leaving.is_none() && self.voice.at >= end - fade {
+                // More than one when the loop was made shorter.
+                rounds = ((self.voice.at - start) / length).floor().max(1.0);
+                let voice = self.voice;
+                let at = voice.at - rounds * length;
+                self.voice = Voice::new(at, voice.step, voice.lock);
+                self.leaving = Some((voice, 1.0));
+            }
+        }
+        let mut out = self.voice.next(track, kernel, stretch, tempo);
+        if let Some((voice, loud)) = &mut self.leaving {
+            let old = voice.next(track, kernel, stretch, tempo);
+            out = [0, 1].map(|c| out[c] + (old[c] - out[c]) * *loud as f32);
+            *loud -= voice.step * tempo / fade;
+            if *loud <= 0.0 {
+                self.leaving = None;
+            }
+        }
+        (out, rounds)
+    }
+}

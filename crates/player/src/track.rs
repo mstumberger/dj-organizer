@@ -1,6 +1,8 @@
 //! A decoded track and what is measured on it once, before it reaches a deck.
 
-use dj_organizer_core::wave::{self, Bands, Column, Levels};
+use dj_organizer_core::wave::{self, Column};
+
+use crate::pyramid::{Pyramid, Span};
 
 /// 4 bytes a frame: at most 240 MB for one track, 22 minutes at 44.1 kHz.
 pub const MAX_FRAMES: usize = 60_000_000;
@@ -57,6 +59,7 @@ pub struct Track {
     pub sound: (f64, f64),
     /// See `dj_organizer_core::wave`.
     pub wave: Vec<Column>,
+    pyramid: Pyramid,
     /// Frames where a hit starts; the time stretch keeps them whole and in place.
     pub(crate) hits: Vec<u32>,
 }
@@ -66,6 +69,7 @@ impl Track {
         let hop = (rate as usize / 200).max(1);
         let blocks = levels(&frames, rate, hop);
         let seconds = frames.len() as f64 / f64::from(rate);
+        let (pyramid, parts) = Pyramid::new(&frames, rate);
         Self {
             id,
             rate,
@@ -73,10 +77,8 @@ impl Track {
             cut,
             trim: trim(&blocks),
             sound: sound(&blocks, hop as f64 / f64::from(rate), seconds),
-            wave: wave::columns(
-                &blocks.iter().map(|l| l.wave).collect::<Vec<_>>(),
-                WAVE_COLUMNS,
-            ),
+            wave: wave::columns(&parts, WAVE_COLUMNS),
+            pyramid,
             hits: hits(&blocks, hop),
             frames,
         }
@@ -87,13 +89,17 @@ impl Track {
     }
 
     pub fn bytes(&self) -> usize {
-        self.frames.len() * 4
+        self.frames.len() * 4 + self.pyramid.bytes()
+    }
+
+    /// The waveform from column `from` on; a column of `level` is 4 to that power frames long.
+    pub fn columns(&self, level: u32, from: usize, count: usize) -> Vec<Span> {
+        self.pyramid.part(&self.frames, level, from, count)
     }
 }
 
 /// One 5 ms block.
 struct Level {
-    wave: Levels,
     /// Mean square of everything, of the bass, and weighted as the ear hears it.
     all: f64,
     bass: f64,
@@ -104,20 +110,18 @@ fn levels(frames: &[[i16; 2]], sample_rate: u32, hop: usize) -> Vec<Level> {
     let rate = f64::from(sample_rate);
     let pole = |hz: f64| 1.0 - (-std::f64::consts::TAU * hz / rate).exp();
     let (a_bass, a_sub, a_air) = (pole(150.0), pole(60.0), pole(1500.0));
-    let mut bands = [Bands::new(sample_rate); 2];
     // Per channel: two bass stages, sub, air.
     let mut s = [[0.0f64; 4]; 2];
     frames
         .chunks(hop)
         .map(|chunk| {
             let mut l = Level {
-                wave: Levels::default(),
                 all: 0.0,
                 bass: 0.0,
                 heard: 0.0,
             };
             for frame in chunk {
-                for ((x, s), bands) in frame.iter().zip(&mut s).zip(&mut bands) {
+                for (x, s) in frame.iter().zip(&mut s) {
                     let x = f64::from(*x) / 32768.0;
                     s[0] += a_bass * (x - s[0]);
                     s[1] += a_bass * (s[0] - s[1]);
@@ -125,7 +129,6 @@ fn levels(frames: &[[i16; 2]], sample_rate: u32, hop: usize) -> Vec<Level> {
                     s[3] += a_air * (x - s[3]);
                     // Close to the K weighting of BS.1770: no rumble, highs 4 dB up.
                     let heard = x - s[2] + 0.58 * (x - s[3]);
-                    bands.add(x, &mut l.wave);
                     l.all += x * x;
                     l.bass += s[1] * s[1];
                     l.heard += heard * heard;

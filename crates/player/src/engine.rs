@@ -1,12 +1,15 @@
 //! Everything between two tracks in memory and the loudspeaker. `render` runs in the audio
 //! callback: it does not allocate, free, lock or wait. Tracks it is done with go back through a queue.
 
-use std::sync::{
-    Arc,
-    atomic::{
-        AtomicBool, AtomicU8, AtomicU32, AtomicU64,
-        Ordering::{Acquire, Relaxed, Release},
+use std::{
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool, AtomicU8, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
+        },
     },
+    time::Instant,
 };
 
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -14,14 +17,17 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::{
     dsp::{Bands, Kernel, Limiter, Slew},
     plan::Transition,
-    track::Track,
-    voice::{Stretch, Voice},
+    track::{Grid, Track},
+    voice::{Head, Stretch, Voice},
 };
 
 /// Gains, tempo and the mix are looked at once per block.
 const BLOCK: usize = 32;
 /// One command gives back at most this many tracks.
 const ROOM: usize = 8;
+/// The shortest and the longest loop, in beats, and the shortest in seconds.
+const LOOP_BEATS: std::ops::RangeInclusive<f64> = 1.0 / 32.0..=512.0;
+const LOOP_SECONDS: f64 = 0.02;
 
 /// A track made ready for one output rate, outside the callback.
 #[derive(Clone)]
@@ -51,6 +57,8 @@ pub struct Program {
     /// track that is playing as soon as the transition before has ended.
     pub outgoing: Option<Loaded>,
     pub incoming: Loaded,
+    /// Only good after the transition with this serial; dropped when that one is over.
+    pub after: Option<u64>,
 }
 
 /// `usize` is the deck, 0 or 1. Times are seconds in the track.
@@ -69,6 +77,20 @@ pub enum Command {
     KeyLock(usize, bool),
     /// Follow the other deck.
     Sync(usize, bool),
+    /// Another beat grid for the track on the deck, without a break in the sound.
+    Grid(usize, Option<Grid>),
+    /// A click on every beat, this loud. 0 is off.
+    Click(usize, f32),
+    /// Goes round in so many beats from here, or makes the running loop that long.
+    Loop(usize, f64),
+    LoopIn(usize),
+    LoopOut(usize),
+    /// Times its length: 0.5 or 2.
+    LoopScale(usize, f64),
+    /// By its own length, 1 on and -1 back.
+    LoopMove(usize, f64),
+    /// Leaves the loop, or goes back into the last one.
+    LoopOn(usize, bool),
     Gain(usize, f32),
     /// Band 0 to 2 for low, mid and high.
     Eq(usize, usize, f32),
@@ -92,10 +114,16 @@ pub enum MixPhase {
 }
 
 /// What the callback tells the outside, as plain numbers.
-#[derive(Default)]
 pub struct Shared {
+    /// Times in `due` count from here.
+    pub(crate) clock: Instant,
+    /// Odd while the numbers of the decks are being written.
+    pub(crate) version: AtomicU64,
+    /// When the last frame that was made will be heard, if the device says so.
+    pub(crate) due: AtomicU64,
     pub(crate) decks: [DeckShared; 2],
     pub(crate) crossfader: AtomicU32,
+    pub(crate) master: AtomicU32,
     pub(crate) mix: AtomicU8,
     pub(crate) mix_serial: AtomicU64,
     /// Commands taken in so far.
@@ -114,9 +142,30 @@ pub(crate) struct DeckShared {
     pub gain: AtomicU32,
     pub level: AtomicU32,
     pub eq: [AtomicU32; 3],
+    /// BPM and first downbeat; BPM 0 is no grid.
+    pub grid: [AtomicU64; 2],
+    /// Start, end and beats; an end of 0 is no loop.
+    pub looped: [AtomicU64; 3],
+    pub looping: AtomicBool,
+    /// Where Loop in was pressed; -1 is nowhere.
+    pub mark: AtomicU64,
+    pub click: AtomicU32,
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            clock: Instant::now(),
+            version: AtomicU64::new(0),
+            due: AtomicU64::new(0),
+            decks: Default::default(),
+            crossfader: AtomicU32::new(0),
+            master: AtomicU32::new(0),
+            mix: AtomicU8::new(0),
+            mix_serial: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+        }
+    }
     pub fn mix_phase(&self) -> MixPhase {
         match self.mix.load(Acquire) {
             1 => MixPhase::Before,
@@ -136,15 +185,89 @@ impl Shared {
 
 /// What sounded before a jump, on its way to silence.
 struct Ghost {
-    voice: Voice,
+    head: Head,
     /// `None`: the track that is still on the deck.
     track: Option<Loaded>,
     fade: f32,
 }
 
+/// Seconds in the track.
+#[derive(Clone, Copy)]
+struct Loop {
+    start: f64,
+    end: f64,
+    /// 0 when it was set without a grid.
+    beats: f64,
+    on: bool,
+}
+
+impl Loop {
+    fn length(&self) -> f64 {
+        self.end - self.start
+    }
+    /// The place in the loop with the same part of a beat.
+    fn wrap(&self, seconds: f64) -> f64 {
+        self.start + (seconds - self.start).rem_euclid(self.length())
+    }
+    fn holds(&self, seconds: f64) -> bool {
+        // The crossfade at the end starts a little before the start.
+        (self.start - 0.006..self.end).contains(&seconds)
+    }
+}
+
+/// The metronome of a deck.
+struct Click {
+    level: f32,
+    /// The beat it was heard on last.
+    beat: f64,
+    /// Output frames since then.
+    since: f64,
+    loud: f32,
+    hz: f64,
+}
+
+impl Click {
+    /// `beats`: where the deck is on its grid.
+    fn next(&mut self, beats: Option<f64>, bpm: f64, rate: f64) -> f32 {
+        self.since += 1.0;
+        if let Some(b) = beats {
+            let beat = (b + 1e-6).floor();
+            // Only on a beat that is reached, not after a jump into the middle of one.
+            if beat != self.beat {
+                self.beat = beat;
+                if (b - beat) * 60.0 / bpm < 0.003 && self.since > 0.08 * rate {
+                    self.since = 0.0;
+                    self.loud = self.level;
+                    self.hz = if beat.rem_euclid(4.0) == 0.0 {
+                        1800.0
+                    } else {
+                        1200.0
+                    };
+                }
+            }
+        }
+        let t = self.since / rate;
+        if t > 0.06 || self.loud == 0.0 {
+            return 0.0;
+        }
+        let wave = (std::f64::consts::TAU * self.hz * t).sin() * (-t / 0.008).exp();
+        wave as f32 * self.loud
+    }
+}
+
 struct Deck {
     loaded: Option<Loaded>,
-    voice: Voice,
+    grid: Option<Grid>,
+    looped: Option<Loop>,
+    /// Where Loop in was pressed.
+    mark: Option<f64>,
+    /// Beats that looping has held the deck back.
+    skipped: f64,
+    /// Track seconds to catch up with the other deck, and the change of tempo that does it.
+    behind: f64,
+    bend: f64,
+    click: Click,
+    head: Head,
     ghost: Option<Ghost>,
     playing: bool,
     /// 1 while playing, with a short way up and down.
@@ -167,7 +290,20 @@ impl Deck {
     fn new(side: f32, rate: f64) -> Self {
         let mut d = Self {
             loaded: None,
-            voice: Voice::new(0.0, 1.0, true),
+            grid: None,
+            looped: None,
+            mark: None,
+            skipped: 0.0,
+            behind: 0.0,
+            bend: 0.0,
+            click: Click {
+                level: 0.0,
+                beat: -1.0,
+                since: 1e9,
+                loud: 0.0,
+                hz: 0.0,
+            },
+            head: Head::new(Voice::new(0.0, 1.0, true)),
             ghost: None,
             playing: false,
             fade: Slew::new(0.0),
@@ -199,12 +335,34 @@ impl Deck {
 
     fn seconds(&self) -> f64 {
         self.track()
-            .map_or(0.0, |t| self.voice.at / f64::from(t.rate))
+            .map_or(0.0, |t| self.head.voice.at / f64::from(t.rate))
     }
 
     /// Beats played per second, now.
     fn beats(&self) -> Option<f64> {
-        Some(self.track()?.grid?.bpm / 60.0 * self.tempo)
+        Some(self.grid?.bpm / 60.0 * self.tempo)
+    }
+
+    /// Where it would be on its grid if it had not looped.
+    fn beat(&self) -> Option<f64> {
+        Some(self.grid?.beats_at(self.seconds()) + self.skipped)
+    }
+
+    fn running_loop(&self) -> Option<Loop> {
+        self.looped.filter(|l| l.on)
+    }
+
+    /// Moves to `seconds`, which may be outside a running loop; the beat goes on. Gives the place in it.
+    fn held(&mut self, seconds: f64) -> f64 {
+        self.skipped = 0.0;
+        let Some(l) = self.running_loop() else {
+            return seconds;
+        };
+        let at = l.wrap(seconds);
+        if let Some(g) = self.grid {
+            self.skipped = (seconds - at) / g.beat();
+        }
+        at
     }
 
     fn sounds(&self) -> bool {
@@ -225,6 +383,8 @@ pub struct Engine {
     rate: f64,
     decks: [Deck; 2],
     crossfader: f32,
+    /// After a preview: to the middle as soon as nothing sounds.
+    recenter: bool,
     master: Slew,
     limiter: Limiter,
     stretch: Stretch,
@@ -234,6 +394,7 @@ pub struct Engine {
     commands: Consumer<Command>,
     done: Producer<Loaded>,
     shared: Arc<Shared>,
+    due: Option<f64>,
 }
 
 /// The engine, where its commands go in, and where tracks it is done with come out. Those must be
@@ -241,12 +402,13 @@ pub struct Engine {
 pub fn engine(rate: u32) -> (Engine, Producer<Command>, Consumer<Loaded>, Arc<Shared>) {
     let (send, commands) = RingBuffer::new(256);
     let (done, garbage) = RingBuffer::new(64);
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared::new());
     let rate = f64::from(rate);
     let mut engine = Engine {
         rate,
         decks: [Deck::new(1.0, rate), Deck::new(1.0, rate)],
         crossfader: 0.5,
+        recenter: false,
         master: Slew::new(0.8),
         limiter: Limiter::new(rate),
         stretch: Stretch::new(rate),
@@ -256,6 +418,7 @@ pub fn engine(rate: u32) -> (Engine, Producer<Command>, Consumer<Loaded>, Arc<Sh
         commands,
         done,
         shared: shared.clone(),
+        due: None,
     };
     engine.crossfade(0.5);
     engine.decks.iter_mut().for_each(|d| d.side.finish());
@@ -282,9 +445,14 @@ impl Engine {
             if let Some(l) = &mut d.loaded {
                 *l = Loaded::new(l.track.clone(), rate, l.serial);
                 let step = f64::from(l.track.rate) / self.rate;
-                d.voice = Voice::new(d.voice.at, step, d.voice.lock);
+                d.head = Head::new(Voice::new(d.head.voice.at, step, d.head.voice.lock));
             }
         }
+    }
+
+    /// How long from now until the last frame of the next `render` is heard.
+    pub fn due_in(&mut self, wait: std::time::Duration) {
+        self.due = Some((self.shared.clock.elapsed() + wait).as_secs_f64());
     }
 
     /// Silence at once, for when nothing listens any more. Not for the callback.
@@ -294,6 +462,8 @@ impl Engine {
             d.fade.finish();
             d.ghost = None;
         }
+        self.settle();
+        self.due = None;
         self.publish();
     }
 
@@ -322,6 +492,7 @@ impl Engine {
             let (block, more) = rest.split_at_mut(frames * 2);
             self.block(block);
             self.advance_mix(frames);
+            self.settle();
             rest = more;
         }
         rest.fill(0.0);
@@ -330,6 +501,7 @@ impl Engine {
 
     fn block(&mut self, out: &mut [f32]) {
         self.follow();
+        self.catch_up(out.len() / 2);
         let Self {
             decks,
             stretch,
@@ -365,18 +537,32 @@ impl Engine {
             // Up fast, so that a first kick keeps its edge.
             d.fade.step = (1.0 / (rate_seconds(d.fade.target) * *rate)) as f32;
             let ghost_step = (1.0 / (0.006 * *rate)) as f32;
+            let from = f64::from(own.track.rate);
+            let region = d
+                .looped
+                .filter(|l| l.on)
+                .map(|l| (l.start * from, l.end * from));
             for sum in &mut sum[..frames] {
                 let mut x = [0.0; 2];
                 let fade = d.fade.next();
+                let speed = d.tempo + d.bend;
+                let mut click = None;
                 if fade > 0.0 {
-                    x = d.voice.next(&own.track, &own.kernel, stretch, d.tempo);
+                    if d.click.level > 0.0 && d.playing {
+                        click = d.grid.map(|g| g.beats_at(d.head.voice.at / from));
+                    }
+                    let rounds;
+                    (x, rounds) = d.head.next(&own.track, &own.kernel, stretch, speed, region);
                     x = x.map(|v| v * fade * trim);
+                    if rounds > 0.0 {
+                        d.skipped += rounds * d.looped.map_or(0.0, |l| l.beats);
+                    }
                 }
                 if let Some(g) = &mut d.ghost
                     && g.fade > 0.0
                 {
                     let l = g.track.as_ref().unwrap_or(own);
-                    let y = g.voice.next(&l.track, &l.kernel, stretch, d.tempo);
+                    let (y, _) = g.head.next(&l.track, &l.kernel, stretch, speed, None);
                     x = [0, 1].map(|c| x[c] + y[c] * g.fade * l.track.trim);
                     g.fade = (g.fade - ghost_step).max(0.0);
                 }
@@ -385,7 +571,8 @@ impl Engine {
                 let y = d.bands.run(x, eq).map(|v| v * gain);
                 d.level = d.level.max(y[0].abs()).max(y[1].abs());
                 let side = d.side.next();
-                *sum = [0, 1].map(|c| sum[c] + y[c] * side);
+                let click = d.click.next(click, d.grid.map_or(1.0, |g| g.bpm), *rate);
+                *sum = [0, 1].map(|c| sum[c] + y[c] * side + click);
                 if d.glide != 0.0 {
                     let left = 1.0 - d.tempo;
                     if left.abs() <= d.glide.abs() {
@@ -397,7 +584,7 @@ impl Engine {
             }
             d.bands.flush();
             // A short way down before the last frame.
-            if d.playing && d.voice.at >= end - 0.006 * d.voice.step * *rate * d.tempo {
+            if d.playing && d.head.voice.at >= end - 0.006 * d.head.voice.step * *rate * d.tempo {
                 d.playing = false;
                 d.fade.target = 0.0;
             }
@@ -413,6 +600,8 @@ impl Engine {
 
     fn publish(&self) {
         let s = &self.shared;
+        s.version.fetch_add(1, SeqCst);
+        s.due.store(self.due.unwrap_or(0.0).to_bits(), Relaxed);
         for (d, out) in self.decks.iter().zip(&s.decks) {
             out.serial
                 .store(d.loaded.as_ref().map_or(0, |l| l.serial), Relaxed);
@@ -420,14 +609,29 @@ impl Engine {
             out.tempo.store(d.tempo.to_bits(), Relaxed);
             out.playing.store(d.playing, Relaxed);
             out.synced.store(d.synced, Relaxed);
-            out.key_lock.store(d.voice.lock, Relaxed);
+            out.key_lock.store(d.head.voice.lock, Relaxed);
             out.gain.store(d.gain.target.to_bits(), Relaxed);
             out.level.store(d.level.to_bits(), Relaxed);
             for (e, out) in d.eq.iter().zip(&out.eq) {
                 out.store(e.target.to_bits(), Relaxed);
             }
+            let put = |to: &[AtomicU64], from: &[f64]| {
+                for (to, v) in to.iter().zip(from) {
+                    to.store(v.to_bits(), Relaxed);
+                }
+            };
+            put(&out.grid, &d.grid.map_or([0.0; 2], |g| [g.bpm, g.first()]));
+            put(
+                &out.looped,
+                &d.looped.map_or([0.0; 3], |l| [l.start, l.end, l.beats]),
+            );
+            out.looping.store(d.running_loop().is_some(), Relaxed);
+            put(std::slice::from_ref(&out.mark), &[d.mark.unwrap_or(-1.0)]);
+            out.click.store(d.click.level.to_bits(), Relaxed);
         }
+        s.version.fetch_add(1, SeqCst);
         s.crossfader.store(self.crossfader.to_bits(), Relaxed);
+        s.master.store(self.master.target.to_bits(), Relaxed);
         let phase = self.mix.as_ref().map_or(MixPhase::Off, |m| m.phase);
         // The serial goes first: whoever sees `Off` with the last serial knows that mix is over.
         if let Some(m) = &self.mix {
@@ -449,25 +653,35 @@ impl Engine {
                 self.decks[d].playing = false;
                 self.decks[d].fade = Slew::new(0.0);
             }
-            Command::Play(d) => self.play(d),
+            Command::Play(d) => {
+                self.recenter = false;
+                self.play(d);
+            }
             Command::Pause(d) => self.pause(d),
             Command::Cue(d) => {
                 self.pause(d);
-                let first = self.decks[d]
-                    .track()
-                    .and_then(|t| t.grid)
-                    .map_or(0.0, |g| g.first());
-                self.seek(d, first);
+                let first = self.decks[d].grid.map_or(0.0, |g| g.first());
+                self.go(d, first);
                 // The old place fades as a ghost; the new one waits in silence.
                 self.decks[d].fade.finish();
             }
             Command::Seek(d, s) => {
-                self.seek(d, s);
+                self.go(d, s);
                 self.align(d);
             }
             Command::Jump(d, beats) => {
-                if let Some(g) = self.decks[d].track().and_then(|t| t.grid) {
-                    self.seek(d, self.decks[d].seconds() + beats * g.beat());
+                let deck = &self.decks[d];
+                if let Some(g) = deck.grid
+                    && beats.is_finite()
+                {
+                    let mut to = deck.seconds() + beats * g.beat();
+                    let inside = deck.running_loop().is_some_and(|l| l.holds(to));
+                    if inside {
+                        self.seek(d, to);
+                    } else {
+                        to += deck.skipped.rem_euclid(1.0) * g.beat();
+                        self.go(d, to);
+                    }
                 }
             }
             Command::Tempo(d, tempo) => {
@@ -480,8 +694,8 @@ impl Engine {
             }
             Command::KeyLock(d, on) => {
                 let deck = &mut self.decks[d];
-                if deck.voice.lock != on {
-                    let voice = Voice::new(deck.voice.at, deck.voice.step, on);
+                if deck.head.voice.lock != on {
+                    let voice = Voice::new(deck.head.voice.at, deck.head.voice.step, on);
                     self.jump(d, voice);
                 }
             }
@@ -494,6 +708,56 @@ impl Engine {
                     self.align(d);
                 }
             }
+            Command::Grid(d, grid) => self.set_grid(d, grid),
+            Command::Click(d, g) => self.decks[d].click.level = level(g, 1.0),
+            Command::Loop(d, beats) => self.loop_beats(d, beats),
+            Command::LoopIn(d) => {
+                let deck = &mut self.decks[d];
+                if deck.loaded.is_some() {
+                    let now = deck.seconds();
+                    deck.mark = Some(deck.grid.map_or(now, |g| g.nearest(now, 1.0)).max(0.0));
+                }
+            }
+            Command::LoopOut(d) => self.loop_out(d),
+            Command::LoopScale(d, by) => {
+                if let Some(l) = self.decks[d].looped {
+                    self.set_loop(d, l.start, l.length() * by, l.beats * by, l.on);
+                }
+            }
+            Command::LoopMove(d, by) => {
+                if let Some(l) = self.decks[d].looped
+                    && by.abs() <= 1024.0
+                {
+                    let away = by * l.length();
+                    let deck = &self.decks[d];
+                    let inside = l.on && l.holds(deck.seconds());
+                    let end = deck.track().map_or(0.0, Track::seconds);
+                    if l.start + away >= -1e-9 && l.end + away <= end - LOOP_SECONDS {
+                        self.set_loop(d, l.start + away, l.length(), l.beats, l.on);
+                        if inside {
+                            self.seek(d, self.decks[d].seconds() + away);
+                            self.decks[d].skipped -= by * l.beats;
+                        }
+                    }
+                }
+            }
+            Command::LoopOn(d, on) => {
+                let deck = &mut self.decks[d];
+                if on {
+                    let now = deck.seconds();
+                    if let Some(l) = &mut deck.looped
+                        && !l.on
+                    {
+                        l.on = true;
+                        if !l.holds(now) {
+                            let at = deck.held(now);
+                            self.seek(d, at);
+                        }
+                    }
+                } else {
+                    self.leave(d);
+                }
+            }
             Command::Gain(d, g) => self.decks[d].gain.target = level(g, 2.0),
             Command::Eq(d, band, g) => {
                 if let Some(e) = self.decks[d].eq.get_mut(band) {
@@ -503,6 +767,12 @@ impl Engine {
             Command::Crossfade(x) => self.crossfade(level(x, 1.0)),
             Command::Master(g) => self.master.target = level(g, 1.0),
             Command::Mix(p) => {
+                let now = self.mix.as_ref().map(|m| m.serial);
+                if p.after.is_some() && p.after != now {
+                    self.release(p.outgoing);
+                    self.release(Some(p.incoming));
+                    return;
+                }
                 if let Some(old) = self.next.take() {
                     self.release(old.outgoing);
                     self.release(Some(old.incoming));
@@ -542,7 +812,7 @@ impl Engine {
         let old = deck.loaded.take();
         if deck.fade.value > 0.0 && old.is_some() {
             deck.ghost = Some(Ghost {
-                voice: deck.voice,
+                head: deck.head,
                 track: old,
                 fade: deck.fade.value,
             });
@@ -550,7 +820,11 @@ impl Engine {
             give_back_one(old, &mut self.done);
         }
         let from = l.as_ref().map_or(1.0, |l| f64::from(l.track.rate));
-        deck.voice = Voice::new(start.max(0.0) * from, from / rate, deck.voice.lock);
+        let lock = deck.head.voice.lock;
+        deck.head = Head::new(Voice::new(start.max(0.0) * from, from / rate, lock));
+        deck.grid = l.as_ref().and_then(|l| l.track.grid);
+        (deck.looped, deck.mark) = (None, None);
+        (deck.skipped, deck.behind) = (0.0, 0.0);
         deck.loaded = l;
         deck.synced = false;
         deck.tempo = 1.0;
@@ -560,7 +834,7 @@ impl Engine {
     fn play(&mut self, d: usize) {
         let deck = &mut self.decks[d];
         let Some(t) = &deck.loaded else { return };
-        if deck.voice.at >= t.track.frames.len() as f64 - 0.01 * f64::from(t.track.rate) {
+        if deck.head.voice.at >= t.track.frames.len() as f64 - 0.01 * f64::from(t.track.rate) {
             self.seek(d, 0.0);
         }
         self.decks[d].playing = true;
@@ -580,8 +854,160 @@ impl Engine {
             return;
         }
         let at = seconds.clamp(0.0, t.seconds()) * f64::from(t.rate);
-        let voice = Voice::new(at, deck.voice.step, deck.voice.lock);
+        let voice = Voice::new(at, deck.head.voice.step, deck.head.voice.lock);
         self.jump(d, voice);
+    }
+
+    /// To another place; one outside a running loop ends the loop.
+    fn go(&mut self, d: usize, seconds: f64) {
+        let deck = &mut self.decks[d];
+        if let Some(l) = &mut deck.looped
+            && !l.holds(seconds)
+        {
+            l.on = false;
+        }
+        deck.skipped = 0.0;
+        self.seek(d, seconds);
+    }
+
+    /// Out of the loop. After one shorter than a beat the deck goes on where the beat is.
+    fn leave(&mut self, d: usize) {
+        let deck = &mut self.decks[d];
+        let Some(l) = deck.looped.as_mut().filter(|l| l.on) else {
+            return;
+        };
+        l.on = false;
+        let part = std::mem::take(&mut deck.skipped).rem_euclid(1.0);
+        if let Some(g) = deck.grid
+            && deck.playing
+            && (1e-6..1.0 - 1e-6).contains(&part)
+        {
+            let at = deck.seconds() + part * g.beat();
+            self.seek(d, at);
+        }
+    }
+
+    fn loop_beats(&mut self, d: usize, beats: f64) {
+        let deck = &self.decks[d];
+        let (Some(g), Some(t)) = (deck.grid, deck.track()) else {
+            return;
+        };
+        if !LOOP_BEATS.contains(&beats) {
+            return;
+        }
+        let length = beats * g.beat();
+        let start = match deck.running_loop() {
+            Some(l) => l.start,
+            None => {
+                let every = beats.min(1.0);
+                let mut start = g.nearest(deck.seconds(), every);
+                if start < 0.0 {
+                    start += every * g.beat();
+                }
+                // The end of the track is no place for a loop.
+                let most = t.seconds() - LOOP_SECONDS - length;
+                if start > most {
+                    start -= ((start - most) / (every * g.beat())).ceil() * every * g.beat();
+                }
+                start
+            }
+        };
+        if !deck.looped.is_some_and(|l| l.on) {
+            self.decks[d].skipped = 0.0;
+        }
+        self.set_loop(d, start, length, beats, true);
+    }
+
+    fn loop_out(&mut self, d: usize) {
+        let deck = &self.decks[d];
+        let Some(start) = deck.running_loop().map(|l| l.start).or(deck.mark) else {
+            return;
+        };
+        let now = deck.seconds();
+        let (length, beats) = match deck.grid {
+            Some(g) => {
+                let beats = ((now - start) / g.beat()).round().max(1.0);
+                (beats * g.beat(), beats)
+            }
+            None => (now - start, 0.0),
+        };
+        if now > start || deck.grid.is_some() {
+            if deck.running_loop().is_none() {
+                self.decks[d].skipped = 0.0;
+            }
+            self.set_loop(d, start, length, beats, true);
+        }
+    }
+
+    /// Nothing changes when it would be too short, too long or not in the track.
+    fn set_loop(&mut self, d: usize, start: f64, length: f64, beats: f64, on: bool) {
+        let deck = &mut self.decks[d];
+        let Some(end) = deck.track().map(Track::seconds) else {
+            return;
+        };
+        let fits = start >= -1e-9 && start + length <= end - LOOP_SECONDS;
+        if fits && length >= LOOP_SECONDS && (beats == 0.0 || LOOP_BEATS.contains(&beats)) {
+            deck.looped = Some(Loop {
+                start: start.max(0.0),
+                end: start + length,
+                beats,
+                on,
+            });
+        }
+    }
+
+    /// The deck plays on; a loop stays on the lines, and a synced deck goes softly to its new place.
+    fn set_grid(&mut self, d: usize, grid: Option<Grid>) {
+        let deck = &mut self.decks[d];
+        let Some(end) = deck.track().map(Track::seconds) else {
+            return;
+        };
+        let old = deck.grid;
+        deck.grid = grid.filter(|g| g.first() < end);
+        // Beats counted before do not fit the new grid; only parts of one matter.
+        deck.skipped = deck.skipped.rem_euclid(1.0);
+        if let (Some(old), Some(new), Some(l)) = (old, deck.grid, deck.looped)
+            && l.beats > 0.0
+        {
+            let ratio = new.bpm / old.bpm;
+            let beats = match ratio {
+                1.9..2.1 => l.beats * 2.0,
+                0.48..0.52 => l.beats / 2.0,
+                _ => l.beats,
+            };
+            let start = new.nearest(l.start, beats.min(1.0)).max(0.0);
+            self.set_loop(d, start, beats * new.beat(), beats, l.on);
+        }
+        self.follow();
+        for d in 0..2 {
+            if let Some((error, beat)) = self.apart(d) {
+                self.decks[d].behind = (error - error.round()) * beat;
+            }
+        }
+    }
+
+    /// For a synced deck that plays with the other one: how many beats it is behind, and its beat in seconds.
+    fn apart(&self, d: usize) -> Option<(f64, f64)> {
+        let (own, lead) = (&self.decks[d], &self.decks[1 - d]);
+        if !own.synced || !own.playing || !lead.playing {
+            return None;
+        }
+        let k = own.beats()? / lead.beats()?;
+        Some((lead.beat()? * k - own.beat()?, own.grid?.beat()))
+    }
+
+    /// Takes a synced deck to the beat of the other one by 1 to 4% of tempo.
+    fn catch_up(&mut self, frames: usize) {
+        let time = frames as f64 / self.rate;
+        for deck in &mut self.decks {
+            if !deck.synced || !deck.playing {
+                deck.behind = 0.0;
+            }
+            let most = (deck.behind.abs() / 2.0).clamp(0.01, 0.04) * time;
+            let step = deck.behind.clamp(-most, most);
+            deck.behind -= step;
+            deck.bend = step / time;
+        }
     }
 
     /// Goes on with another voice on the same track, without a click.
@@ -590,21 +1016,29 @@ impl Engine {
         let quieter = |g: &Ghost| g.track.is_none() && g.fade < deck.fade.value;
         if deck.fade.value > 0.0 && deck.ghost.as_ref().is_none_or(quieter) {
             deck.ghost = Some(Ghost {
-                voice: deck.voice,
+                head: deck.head,
                 track: None,
                 fade: deck.fade.value,
             });
             deck.fade.value = 0.0;
         }
-        deck.voice = voice;
+        deck.head = Head::new(voice);
     }
 
     fn crossfade(&mut self, x: f32) {
         self.crossfader = x;
+        self.recenter = false;
         let a = x * std::f32::consts::FRAC_PI_2;
         // Exactly 0 at the ends.
         self.decks[0].side.target = if x >= 1.0 { 0.0 } else { a.cos() };
         self.decks[1].side.target = if x <= 0.0 { 0.0 } else { a.sin() };
+    }
+
+    /// Where a preview left the crossfader one deck cannot be heard. It moves when that changes no sound.
+    fn settle(&mut self) {
+        if self.recenter && self.mix.is_none() && !self.decks.iter().any(Deck::sounds) {
+            self.crossfade(0.5);
+        }
     }
 
     /// The tempo of a synced deck.
@@ -613,7 +1047,7 @@ impl Engine {
             if !self.decks[d].synced {
                 continue;
             }
-            let bpm = self.decks[d].track().and_then(|t| t.grid).map(|g| g.bpm);
+            let bpm = self.decks[d].grid.map(|g| g.bpm);
             if let (Some(bpm), Some(lead)) = (bpm, self.decks[1 - d].beats()) {
                 self.decks[d].tempo = fold(lead * 60.0 / bpm);
             }
@@ -626,19 +1060,19 @@ impl Engine {
         if !(own.synced || lead.synced) || !(own.playing && lead.playing) {
             return;
         }
-        let grid = |d: &Deck| d.track().and_then(|t| t.grid);
-        let (Some(g), Some(lead_grid)) = (grid(own), grid(lead)) else {
+        let (Some(g), Some(now), Some(lead_beat)) = (own.grid, own.beat(), lead.beat()) else {
             return;
         };
         // 1, or 2 or a half when one BPM is about twice the other.
         let k = own.beats().unwrap_or(1.0) / lead.beats().unwrap_or(1.0);
-        let wanted = lead_grid.beats_at(lead.seconds()) * k;
-        let now = g.beats_at(own.seconds());
+        let wanted = lead_beat * k;
         let mut beat = wanted + 4.0 * ((now - wanted) / 4.0).round();
         if g.seconds_at(beat) < 0.0 {
             beat += 4.0;
         }
-        let at = g.seconds_at(beat);
+        let at = self.decks[d].held(g.seconds_at(beat));
+        self.decks[d].behind = 0.0;
+        let own = &self.decks[d];
         if (at - own.seconds()).abs() > 1e-6 {
             self.seek(d, at);
         }
@@ -664,11 +1098,14 @@ impl Engine {
         self.decks[1 - out].fade = Slew::new(0.0);
         for deck in &mut self.decks {
             deck.synced = false;
+            (deck.looped, deck.mark, deck.skipped) = (None, None, 0.0);
+            deck.click.level = 0.0;
             deck.gain.target = 1.0;
             deck.eq.iter_mut().for_each(|e| e.target = 1.0);
             // A mix always keeps the key.
-            if !deck.voice.lock {
-                deck.voice = Voice::new(deck.voice.at, deck.voice.step, true);
+            let voice = deck.head.voice;
+            if !voice.lock {
+                deck.head = Head::new(Voice::new(voice.at, voice.step, true));
             }
         }
         self.crossfade(out as f32);
@@ -685,6 +1122,7 @@ impl Engine {
     }
 
     fn end_mix(&mut self) {
+        self.recenter = true;
         self.decks.iter_mut().for_each(|d| d.eq[0].target = 1.0);
     }
 
@@ -729,7 +1167,8 @@ impl Engine {
             MixPhase::Overlap => {
                 m.frames += frames as f64;
                 let x = (m.frames / length).min(1.0);
-                let toward = if into == 1 { x } else { 1.0 - x };
+                let at = m.t.crossfader(x);
+                let toward = if into == 1 { at } else { 1.0 - at };
                 self.crossfade(toward as f32);
                 if m.t.bass_swap {
                     // Within about one beat around the middle.

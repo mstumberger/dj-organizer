@@ -11,7 +11,8 @@ use std::{
 };
 
 use dj_organizer_player::{
-    Alarm, Command, MixPhase, Player, Program, Seat, Speaker, Stream, Track, TrackSource, plan,
+    Alarm, Command, MixPhase, Player, Program, Seat, Speaker, Stream, Track, TrackSource,
+    plan::{self, Style},
 };
 
 use crate::common::*;
@@ -48,7 +49,7 @@ fn a_set_of_three_plays_without_a_gap() {
     ];
     let items: Vec<plan::Item> = songs.iter().map(|t| (&**t).into()).collect();
     for whole in [true, false] {
-        let plans = plan::plan(&items, whole);
+        let plans = plan::plan(&items, whole, &Style::default());
         let mut rig = Rig::new();
         for (i, p) in plans.iter().enumerate() {
             let mut transition = p.transition;
@@ -62,6 +63,7 @@ fn a_set_of_three_plays_without_a_gap() {
                 transition,
                 outgoing,
                 incoming,
+                after: None,
             }));
             if i == 0 {
                 rig.run(0.01);
@@ -107,7 +109,7 @@ fn a_mix_is_on_the_beat_swaps_the_bass_and_comes_back_to_its_tempo() {
         })
     };
     let (a, b) = (bass(126.0, 50.0), bass(129.0, 80.0));
-    let p = plan::pair(&(&*a).into(), &(&*b).into(), 0.0, false).transition;
+    let p = plan::pair(&(&*a).into(), &(&*b).into(), 0.0, false, &Style::default()).transition;
     let mut rig = Rig::new();
     let (outgoing, incoming) = (Some(rig.loaded(&a)), rig.loaded(&b));
     rig.send(Command::Mix(Program {
@@ -115,6 +117,7 @@ fn a_mix_is_on_the_beat_swaps_the_bass_and_comes_back_to_its_tempo() {
         transition: p,
         outgoing,
         incoming,
+        after: None,
     }));
     rig.send(Command::MixEnd);
     let lead = p.out_at - p.start.unwrap();
@@ -137,6 +140,193 @@ fn a_mix_is_on_the_beat_swaps_the_bass_and_comes_back_to_its_tempo() {
     for w in tail.windows(2) {
         assert!((w[1].0 - w[0].0 - own).abs() < 0.004);
     }
+}
+
+/// The overlap of a mix of `a` into `b` and nothing else, with its plan.
+fn overlap(a: &Arc<Track>, b: &Arc<Track>, style: &Style) -> (Vec<f32>, plan::Transition) {
+    let p = plan::pair(&(&**a).into(), &(&**b).into(), 0.0, false, style);
+    assert_eq!(p.note, None);
+    let t = p.transition;
+    let mut rig = Rig::new();
+    let (outgoing, incoming) = (Some(rig.loaded(a)), rig.loaded(b));
+    rig.send(Command::Mix(Program {
+        serial: 1,
+        transition: t,
+        outgoing,
+        incoming,
+        after: None,
+    }));
+    rig.run(t.out_at - t.start.unwrap());
+    (rig.run(t.length), t)
+}
+
+fn style(beats: u32, hold: f64, bass_swap: bool) -> Style {
+    Style {
+        beats,
+        hold,
+        bass_swap,
+        ..Style::default()
+    }
+}
+
+#[test]
+fn the_crossfader_rests_where_it_should_and_never_steps() {
+    let quiet = |hz: f64| {
+        track(44_100, 60.0, Some((128.0, 0.0)), move |t| {
+            0.05 * (TAU * hz * t).sin()
+        })
+    };
+    let (a, b) = (quiet(600.0), quiet(1000.0));
+    for (hold, places) in [
+        (0.0, [0.0, 0.25, 0.5, 0.75, 1.0]),
+        // 8 beats there, 16 of rest, 8 on.
+        (0.5, [0.0, 0.5, 0.5, 0.5, 1.0]),
+        (0.75, [0.0, 0.5, 0.5, 0.5, 1.0]),
+    ] {
+        let (x, t) = overlap(&a, &b, &style(32, hold, true));
+        // 20 ms around a place, one after the other because the ends have only one side.
+        let part = |share: f64| {
+            let n = 960;
+            let at = (share * x.len() as f64) as usize;
+            &x[at.saturating_sub(n / 2).min(x.len() - n)..][..n]
+        };
+        let full = tone(part(0.0), 600.0);
+        for (share, place) in [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().zip(places) {
+            assert_eq!(t.crossfader(share), place);
+            let side = place * std::f64::consts::FRAC_PI_2;
+            let got = [600.0, 1000.0].map(|hz| tone(part(share), hz) / full);
+            let want = [side.cos(), side.sin()];
+            for i in 0..2 {
+                assert!(
+                    (got[i] - want[i]).abs() < 0.03,
+                    "{hold} at {share}: {got:?} instead of {want:?}"
+                );
+            }
+        }
+        // From one 10 ms to the next no tone changes by more than the slow move.
+        for hz in [600.0, 1000.0] {
+            let levels: Vec<f64> = x
+                .as_chunks::<480>()
+                .0
+                .iter()
+                .map(|p| tone(p, hz) / full)
+                .collect();
+            for w in levels.windows(2) {
+                assert!((w[1] - w[0]).abs() < 0.03, "{hold} {hz}: {w:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_beats_stay_together_for_128_beats() {
+    let mut worst = 0.0f64;
+    let a = clicks(44_100, 150.0, 126.0, 0.25);
+    let b = clicks(48_000, 150.0, 129.3, 0.4);
+    let (x, _) = overlap(&a, &b, &style(128, 0.75, false));
+    let beat = 60.0 / 126.0;
+    let found = onsets(&x);
+    // Two clicks more than 125 ms apart would both be counted.
+    assert!((126..=129).contains(&found.len()), "{}", found.len());
+    for (t, _) in found {
+        let off = (t / beat).fract() * beat;
+        worst = worst.max(off.min(beat - off));
+    }
+    assert!(worst < 0.006, "{worst}");
+}
+
+#[test]
+fn the_bass_changes_over_within_a_beat_in_the_middle_or_not_at_all() {
+    let bass = |hz: f64| {
+        track(44_100, 60.0, Some((128.0, 0.0)), move |t| {
+            0.05 * (TAU * hz * t).sin()
+        })
+    };
+    let (a, b) = (bass(50.0), bass(80.0));
+    let beat = 60.0 / 128.0;
+    for swap in [true, false] {
+        let (x, _) = overlap(&a, &b, &style(32, 0.5, swap));
+        let at = |beats: f64| {
+            let from = (beats * beat * f64::from(RATE)) as usize;
+            // 100 ms: whole waves of both.
+            [50.0, 80.0].map(|hz| tone(&x[from..from + 4800], hz))
+        };
+        let full = at(0.0)[0];
+        // In the rest both would be at 0.71 of the full level.
+        let [one, two] = [at(14.0), at(17.0)].map(|v| v.map(|v| v / full));
+        if swap {
+            assert!(one[0] > 0.65 && one[1] < 0.06, "{one:?}");
+            assert!(two[1] > 0.65 && two[0] < 0.06, "{two:?}");
+            for i in 32..96 {
+                let [p, q] = at(f64::from(i) / 4.0).map(|v| v / full);
+                assert!(p.min(q) < 0.5, "both at beat {}", f64::from(i) / 4.0);
+            }
+        } else {
+            assert!(one.iter().chain(&two).all(|v| (v - 0.71).abs() < 0.06));
+        }
+    }
+}
+
+#[test]
+fn two_loud_tracks_do_not_make_the_limiter_pump_in_the_middle() {
+    // As loud as club music gets: a clipped kick and bass line with a bright top, on the beat of the other.
+    let loud = |hz: f64| {
+        track(44_100, 60.0, Some((140.0, 0.0)), move |t| {
+            let x = (t * 140.0 / 60.0).fract();
+            let kick = (TAU * 52.0 * t).sin() * (-x * 4.0).exp();
+            (3.0 * kick + 1.2 * (TAU * hz * t).sin() + 0.5 * (TAU * 5010.0 * t).sin())
+                .clamp(-0.98, 0.98)
+        })
+    };
+    let (a, b) = (loud(82.0), loud(98.0));
+    for swap in [true, false] {
+        let (x, _) = overlap(&a, &b, &style(32, 0.5, swap));
+        let rest = &x[x.len() / 4..x.len() * 3 / 4];
+        let top = rest.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(top < 0.97, "{swap}: the limiter works at {top}");
+        // About as loud as before the mix. With the bass swap one bass plays alone, at the 0.71 that
+        // the crossfader gives each side in the middle: 3 dB less, for music that is mostly bass.
+        let before = rms(&x[..x.len() / 32]);
+        let ratio = 20.0 * (rms(rest) / before).log10();
+        let least = if swap { -3.3 } else { -2.0 };
+        assert!((least..2.5).contains(&ratio), "{swap}: {ratio:.1} dB");
+    }
+}
+
+#[test]
+fn a_new_style_counts_from_the_next_transition_and_again_plays_this_one() {
+    let songs = [500.0, 600.0, 700.0].map(|hz| Some(song(90.0, 128.0, hz)));
+    let player = Arc::new(Player::new(Box::new(Fake::default())));
+    assert!(player.set_style(style(16, 0.5, true)));
+    assert!(!player.set_style(style(17, 0.5, true)));
+    assert_eq!(player.style().beats, 16);
+    player
+        .start_mix(Box::new(Songs(songs.into())), 0, false)
+        .unwrap();
+    let mix = |from: usize| {
+        let mut found = None;
+        until("a transition", || {
+            found = player.view().mix.filter(|m| m.from == from && !m.loading);
+            found.is_some()
+        });
+        found.unwrap()
+    };
+    assert_eq!(mix(0).beats, 16);
+    // The next one is already planned; it is planned again.
+    player.set_style(style(64, 0.5, true));
+    assert_eq!(mix(0).beats, 16);
+    player.step_mix(0).unwrap();
+    until("this one again", || {
+        player
+            .view()
+            .mix
+            .is_some_and(|m| m.from == 0 && m.beats == 64)
+    });
+    player.set_style(style(8, 0.5, true));
+    let next = mix(1);
+    assert_eq!(next.beats, 8);
+    assert!((next.seconds - 8.0 * 60.0 / 128.0).abs() < 1e-9);
+    player.stop();
 }
 
 /// Runs the engine about ten times faster than real, into nothing.
@@ -303,4 +493,55 @@ fn a_missing_or_lost_device_is_said_and_the_decks_stay() {
         player.view();
         Arc::strong_count(&t) == 1
     });
+}
+
+#[test]
+fn the_crossfader_goes_back_to_the_middle_when_a_preview_is_over_and_silent() {
+    let player = Arc::new(Player::new(Box::new(Fake::default())));
+    let songs = || {
+        let s = |hz| Some(song(40.0, 128.0, hz));
+        Box::new(Songs(vec![s(500.0), s(600.0)]))
+    };
+    let place = || player.levels().0;
+    let playing = || player.view().decks.iter().any(|d| d.playing);
+    // By hand it stays where it is.
+    player.load(0, &song(40.0, 128.0, 500.0)).unwrap();
+    player.send(Command::Crossfade(0.0)).unwrap();
+    player.send(Command::Play(0)).unwrap();
+    player.stop();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(place(), 0.0);
+
+    // The end around a transition, then the end of a track that plays on after the last transition.
+    for whole in [false, true] {
+        player.start_mix(songs(), 0, whole).unwrap();
+        until("the other side", || place() == 1.0);
+        until("the end", || !player.mixing());
+        let mut seen = 0;
+        loop {
+            // Read before asking whether something plays, so that the answer is true for it too.
+            let at = place();
+            if !playing() {
+                break;
+            }
+            assert_eq!(at, 1.0, "it moved while a deck played");
+            seen += 1;
+        }
+        assert!(!whole || seen > 0, "the last track plays on");
+        until("the middle", || place() == 0.5);
+    }
+
+    // Stopped in the middle of it.
+    player.start_mix(songs(), 0, true).unwrap();
+    until("the first track", || place() == 0.0 && playing());
+    player.stop();
+    until("the middle again", || place() == 0.5);
+
+    // What the user does after a preview counts.
+    player.start_mix(songs(), 0, true).unwrap();
+    until("the last track alone", || !player.mixing());
+    player.send(Command::Crossfade(0.9)).unwrap();
+    player.send(Command::Pause(1)).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(place(), 0.9);
 }
