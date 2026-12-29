@@ -40,7 +40,8 @@ pub enum AnalysisError {
 
 /// Tags and file names are untrusted: control characters never reach the terminal.
 pub fn clean(text: &str) -> String {
-    text.chars()
+    dj_organizer_core::paths::plain(text)
+        .chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
 }

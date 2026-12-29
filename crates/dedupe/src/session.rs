@@ -4,7 +4,6 @@
 use std::{
     fs::{self, File, TryLockError},
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -16,11 +15,11 @@ use dj_organizer_core::{
 };
 use dj_organizer_scan::{
     audio::{self, Hashes},
-    files::{bytes_path, mtime_ns, open_regular},
+    files::{bytes_path, free_space, id, id_of, mtime_ns, open_regular},
 };
 
 use crate::{
-    mover::{Mover, Settled, Step, exists, is_crash},
+    mover::{Mover, Settled, Step, exists, is_crash, remove},
     plan::{Plan, Planned, Target, numbered, quarantine_path},
     playlists,
     store::{self, Track},
@@ -322,15 +321,14 @@ impl Session {
 
     /// Files from another drive are copied, so they need room.
     fn check_space(&self, plan: &Plan) -> anyhow::Result<()> {
-        let here = self.layout.root().metadata()?.dev();
+        let here = id(self.layout.root())?.drive;
         let need: u64 = plan
             .moves
             .iter()
-            .filter(|p| p.track.path.metadata().is_ok_and(|m| m.dev() != here))
+            .filter(|p| id(&p.track.path).is_ok_and(|i| i.drive != here))
             .map(|p| p.track.size as u64)
             .sum();
-        let fs = rustix::fs::statvfs(self.layout.root())?;
-        let free = fs.f_bavail.saturating_mul(fs.f_frsize);
+        let free = free_space(self.layout.root())?;
         ensure!(
             need == 0 || need.saturating_add(1 << 30) < free,
             "not enough space in {}: {} MB needed, {} MB free",
@@ -676,7 +674,7 @@ impl Session {
             if one_file(&m.to, &k.path) {
                 return skip("it is the same file as the one that replaced it");
             }
-            fs::remove_file(&m.to)?;
+            remove(&m.to)?;
         }
         let tx = self.lib.conn_mut().transaction()?;
         tx.execute("UPDATE moves SET state='purged' WHERE id=?1", [m.id])?;
@@ -742,8 +740,8 @@ fn read_whole(t: &Track) -> io::Result<Hashes> {
     let mut f = t.file_ref().open_unchanged()?;
     let h = audio::hash(&mut f)?;
     let (a, b) = (f.metadata()?, t.path.symlink_metadata()?);
-    let id = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), mtime_ns(m));
-    if id(&a) != id(&b) {
+    let size_and_date = |m: &fs::Metadata| (m.len(), mtime_ns(m));
+    if !id_of(&f)?.same_file(&id(&t.path)?) || size_and_date(&a) != size_and_date(&b) {
         return Err(io::Error::other("changed while it was read"));
     }
     Ok(h)
@@ -751,8 +749,8 @@ fn read_whole(t: &Track) -> io::Result<Hashes> {
 
 /// Also true for hard links: removing one name would free nothing.
 fn one_file(a: &Path, b: &Path) -> bool {
-    match (a.symlink_metadata(), b.symlink_metadata()) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+    match (id(a), id(b)) {
+        (Ok(a), Ok(b)) => a.same_file(&b),
         _ => true,
     }
 }

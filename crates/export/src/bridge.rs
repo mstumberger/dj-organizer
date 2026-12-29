@@ -5,9 +5,9 @@ mod cues;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    env::consts::EXE_SUFFIX,
     fs::{self, File},
     io::{BufRead, BufReader, Cursor, Write},
-    os::unix::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -19,6 +19,7 @@ use binrw::BinRead;
 use dj_organizer_analysis::cues as library_cues;
 use dj_organizer_core::{
     CamelotKey, Library, Mode,
+    paths::{bytes_path, plain},
     rusqlite::{Connection, params},
     structure::Mark,
 };
@@ -75,6 +76,13 @@ pub struct Job {
     pub notes: Vec<String>,
 }
 
+fn quoted(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) if cfg!(windows) => format!("\"{}\"", plain(text)),
+        _ => format!("{path:?}"),
+    }
+}
+
 fn classic_key(key: CamelotKey) -> String {
     const NAMES: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -123,7 +131,7 @@ pub fn plan(library: &Library, names: &[String]) -> anyhow::Result<Job> {
                 tracks.push(at);
                 continue;
             }
-            let path = PathBuf::from(std::ffi::OsString::from_vec(row.get(1)?));
+            let path = bytes_path(row.get(1)?);
             let state: String = row.get(2)?;
             let duration_ms = u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
             let key: Option<String> = row.get(6)?;
@@ -145,7 +153,7 @@ pub fn plan(library: &Library, names: &[String]) -> anyhow::Result<Job> {
                     tracks.push(job.tracks.len());
                     job.tracks.push(t);
                 }
-                Err(why) => problems.push(format!("{path:?}: {why}")),
+                Err(why) => problems.push(format!("{}: {why}", quoted(&path))),
             }
         }
         if tracks.is_empty() && problems.is_empty() {
@@ -527,7 +535,7 @@ fn verify(
                 let Some(entry) = entry else { continue };
                 let kept: Vec<_> = kept.iter().filter(|k| k.track == at).collect();
                 if let Err(e) = check_files(mount, entry, &job.tracks[at], &kept) {
-                    problems.push(format!("{:?}: {e:#}", job.tracks[at].path));
+                    problems.push(format!("{}: {e:#}", quoted(&job.tracks[at].path)));
                 }
             }
         }
@@ -589,8 +597,8 @@ fn check_entries(
         });
         if !same {
             problems.push(format!(
-                "{db}: {:?} has other values: {entry:?}",
-                track.path
+                "{db}: {} has other values: {entry:?}",
+                quoted(&track.path)
             ));
         }
     }
@@ -678,6 +686,22 @@ fn grid_matches(beats: &[Beat], track: &JobTrack) -> bool {
 
 // Export -----------------------------------------------------------------------------------
 
+/// The part of the environment that `dj-organizer-cdj` gets.
+#[cfg(unix)]
+const PASSED_ON: [&str; 4] = ["HOME", "PATH", "LANG", "TZ"];
+/// Without `SystemRoot` parts of Windows do not work, and it says where temporary files go.
+#[cfg(windows)]
+const PASSED_ON: [&str; 8] = [
+    "SystemRoot",
+    "SystemDrive",
+    "PATH",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
 /// The program `dj-organizer-cdj`.
 #[derive(Debug, Clone)]
 pub struct Bridge {
@@ -737,7 +761,9 @@ impl Bridge {
     pub fn find() -> anyhow::Result<Self> {
         let program = match std::env::var_os("DJ_ORGANIZER_CDJ") {
             Some(path) => PathBuf::from(path),
-            None => std::env::current_exe()?.with_file_name("dj-organizer-cdj"),
+            None => {
+                std::env::current_exe()?.with_file_name(format!("dj-organizer-cdj{EXE_SUFFIX}"))
+            }
         };
         ensure!(
             program.is_file(),
@@ -753,7 +779,14 @@ impl Bridge {
         request: &serde_json::Value,
         progress: &mut dyn FnMut(Progress),
     ) -> anyhow::Result<EdbDump> {
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Its log; what matters comes back as warnings or an error.
@@ -762,7 +795,7 @@ impl Bridge {
             .env_clear()
             .envs(
                 std::env::vars_os()
-                    .filter(|(k, _)| ["HOME", "PATH", "LANG", "TZ"].iter().any(|n| k == n)),
+                    .filter(|(k, _)| PASSED_ON.iter().any(|n| k.eq_ignore_ascii_case(n))),
             )
             .spawn()
             .with_context(|| self.program.display().to_string())?;
@@ -808,6 +841,9 @@ impl Bridge {
         progress: &mut dyn FnMut(Progress),
     ) -> anyhow::Result<Report> {
         let mount = &target.mount;
+        // The top of a drive needs no `\\?\`, and dj-usb-tkit compares it with what Windows lists.
+        let shown = PathBuf::from(plain(&mount.to_string_lossy()));
+        let named = if cfg!(windows) { &shown } else { mount };
         let data = work.join("cdj");
         let databases = mount.join(DATABASE_DIR);
         let existing =
@@ -816,7 +852,7 @@ impl Bridge {
         let mut before = None;
         if existing {
             backup_dir = Some(backup(&databases, &work.join("stick-backups"))?);
-            let read = serde_json::json!({"op": "read", "mount": mount, "data_dir": data});
+            let read = serde_json::json!({"op": "read", "mount": named, "data_dir": data});
             let edb = self.run(&read, &mut |_| ())?.stick()?;
             let pdb = read_pdb(mount)?;
             let mut broken = broken_files(mount, &pdb);
@@ -825,7 +861,7 @@ impl Bridge {
         }
         check_space(job, target, before.as_ref())?;
         let request = serde_json::json!({
-            "op": "export", "mount": mount, "data_dir": data,
+            "op": "export", "mount": named, "data_dir": data,
             "playlists": job.playlists, "tracks": job.tracks,
         });
         let hint = || match &backup_dir {

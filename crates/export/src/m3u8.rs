@@ -4,9 +4,10 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io::{self, Write},
-    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
 };
+
+use dj_organizer_core::paths::{bytes_path, path_bytes, plain, typed};
 
 use crate::names::printable;
 
@@ -21,13 +22,31 @@ pub struct Entry {
     pub label: String,
 }
 
-/// `to` as seen from the folder `from`. Both must be absolute.
+/// `to` as seen from the folder `from`. Both must be absolute. From another drive that is `to` itself.
 pub fn relative(from: &Path, to: &Path) -> PathBuf {
     let (a, b): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
     let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     std::iter::repeat_n(Component::ParentDir, a.len() - same)
         .chain(b[same..].iter().copied())
         .collect()
+}
+
+/// A path as it stands in a list: with `/` on every system, because sticks and folders travel. Only a path
+/// that starts with a drive stays as Windows writes it.
+fn line(p: &Path) -> Vec<u8> {
+    match p.to_str() {
+        Some(text) if cfg!(windows) && p.is_absolute() => plain(text).into_bytes(),
+        Some(text) if cfg!(windows) => text.replace('\\', "/").into_bytes(),
+        _ => path_bytes(p).to_vec(),
+    }
+}
+
+/// The opposite of [`line`].
+fn path(line: &[u8]) -> PathBuf {
+    match std::str::from_utf8(line) {
+        Ok(text) if cfg!(windows) => typed(text),
+        _ => bytes_path(line.to_vec()),
+    }
 }
 
 /// Removes `.` and `..` without looking at the disk.
@@ -53,7 +72,7 @@ pub fn write(file: &Path, entries: &[Entry]) -> io::Result<Vec<PathBuf>> {
     let mut rejected = Vec::new();
     for e in entries {
         let rel = relative(dir, &e.path);
-        let bytes = rel.as_os_str().as_bytes();
+        let bytes = line(&rel);
         if bytes.iter().any(|b| matches!(b, b'\n' | b'\r')) {
             rejected.push(e.path.clone());
             continue;
@@ -61,10 +80,10 @@ pub fn write(file: &Path, entries: &[Entry]) -> io::Result<Vec<PathBuf>> {
         let label = printable(&e.label);
         writeln!(out, "#EXTINF:{},{label}", e.seconds.unwrap_or(-1))?;
         // "./" keeps a name that starts with "#" or a space from being read as something else.
-        if !bytes.starts_with(b"../") {
+        if !bytes.starts_with(b"../") && !rel.is_absolute() {
             out.extend(b"./");
         }
-        out.extend(bytes);
+        out.extend(&bytes);
         out.push(b'\n');
     }
 
@@ -114,8 +133,8 @@ pub fn read(file: &Path, allowed: &Path) -> io::Result<List> {
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
-        let path = normal(&dir.join(OsStr::from_bytes(line)));
-        if line.contains(&0) || !path.starts_with(normal(allowed)) {
+        let path = normal(&dir.join(path(line)));
+        if path_bytes(&path).contains(&0) || !path.starts_with(normal(allowed)) {
             out.rejected.push(printable(&String::from_utf8_lossy(line)));
         } else {
             out.entries.push(path);
@@ -147,6 +166,24 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn lists_have_slashes_and_plain_drives() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let file = root.join("p.m3u8");
+        let paths = [root.join(r"a\b.mp3"), r"\\?\Q:\x\Vol.\y.mp3".into()];
+        let entries = paths.clone().map(|path| Entry { path, ..entry("") });
+        write(&file, &entries).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\n./a/b.mp3\n"), "{text}");
+        assert!(text.contains("\nQ:\\x\\Vol.\\y.mp3\n"), "{text}");
+        let list = read(&file, &root).unwrap();
+        assert_eq!((list.entries.len(), list.rejected.len()), (1, 1));
+        assert_eq!(list.entries[0], paths[0]);
+        assert_eq!(path(br"Q:\x\Vol.\y.mp3"), paths[1]);
+    }
+
     #[test]
     fn what_is_written_is_read_back() {
         let d = tempfile::tempdir().unwrap();
@@ -161,15 +198,20 @@ mod tests {
         .iter()
         .map(|s| s.as_bytes().to_vec())
         .collect();
-        names.push(b"\xff\xfe.mp3".to_vec());
+        if cfg!(unix) {
+            names.push(b"\xff\xfe.mp3".to_vec());
+        }
         let entries: Vec<_> = names
             .iter()
             .map(|n| Entry {
-                path: normal(&d.path().join("sub").join(OsStr::from_bytes(n))),
+                path: normal(&d.path().join("sub").join(bytes_path(n.clone()))),
                 ..entry("")
             })
             .collect();
-        let bad = entry("/x/line\nbreak.mp3");
+        let bad = Entry {
+            path: d.path().join("line\nbreak.mp3"),
+            ..entry("")
+        };
         let all = [entries.clone(), vec![bad.clone()]].concat();
         assert_eq!(write(&file, &all).unwrap(), [bad.path]);
         let list = read(&file, d.path()).unwrap();

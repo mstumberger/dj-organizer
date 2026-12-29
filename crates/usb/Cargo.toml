@@ -9,11 +9,19 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+dj-organizer-core.workspace = true
+serde.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 # Free space and cluster size of a mounted stick, without unsafe code.
 rustix = { version = "1", features = ["fs"] }
 # UDisks2 over D-Bus: partitioning and formatting without root.
 zbus = "5"
-serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The same without unsafe code: cluster size (MIT OR Apache-2.0) and the list of drives (MIT).
+fs4 = { version = "1.1", default-features = false, features = ["sync"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk"] }
 
 [dev-dependencies]
 tempfile.workspace = true

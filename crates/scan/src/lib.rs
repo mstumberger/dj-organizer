@@ -158,7 +158,7 @@ struct Read {
 pub fn scan(lib: &mut Library, roots: &[PathBuf], opt: ScanOptions) -> anyhow::Result<ScanReport> {
     prepare(lib.conn())?;
     let mut report = ScanReport::default();
-    let known = load_known(lib.conn())?;
+    let mut known = load_known(lib.conn())?;
 
     let mut walks = Vec::new();
     let mut looking = Looking {
@@ -208,6 +208,10 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], opt: ScanOptions) -> anyhow::R
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut jobs = Vec::new();
     let tx = lib.conn_mut().transaction()?;
+    if cfg!(windows) {
+        let found = walks.iter().flat_map(|(w, _)| &w.files);
+        follow_case(&tx, &mut known, found)?;
+    }
     for (w, root) in &walks {
         for (p, e) in &w.unreadable {
             report.warnings.push(format!("{}: {e}", p.display()));
@@ -307,6 +311,36 @@ fn load_known(conn: &Connection) -> anyhow::Result<HashMap<PathBuf, Known>> {
         ))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// `a.mp3` became `A.mp3`: where names ignore case that is the same file, so it keeps its row.
+fn follow_case<'a>(
+    conn: &Connection,
+    known: &mut HashMap<PathBuf, Known>,
+    found: impl Iterator<Item = &'a Found>,
+) -> anyhow::Result<()> {
+    let folded = |p: &Path| p.to_string_lossy().to_lowercase();
+    let mut spellings: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for p in known.keys() {
+        spellings.entry(folded(p)).or_default().push(p.clone());
+    }
+    for f in found {
+        if known.contains_key(&f.path) {
+            continue;
+        }
+        let old = spellings.get(&folded(&f.path)).and_then(|o| {
+            o.iter()
+                .find(|o| o.canonicalize().is_ok_and(|p| p == f.path))
+        });
+        if let Some((_, k)) = old.and_then(|o| known.remove_entry(o)) {
+            conn.execute(
+                "UPDATE files SET path=?2 WHERE id=?1",
+                params![k.id, path_bytes(&f.path)],
+            )?;
+            known.insert(f.path.clone(), k);
+        }
+    }
+    Ok(())
 }
 
 fn set_mount(conn: &Connection, id: i64, mount: &Path) -> anyhow::Result<()> {
@@ -524,5 +558,7 @@ fn mark_missing(
 
 #[cfg(test)]
 mod testfiles;
+#[cfg(test)]
+mod testlocks;
 #[cfg(test)]
 mod tests;

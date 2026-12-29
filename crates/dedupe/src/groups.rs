@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -72,10 +71,10 @@ pub fn current(lib: &Library, tracks_dir: &Path) -> anyhow::Result<Current> {
             Ok(m)
                 if m.is_file() && m.len() as i64 == t.size && files::mtime_ns(&m) == t.mtime_ns =>
             {
-                if seen.insert((m.dev(), m.ino())) {
-                    out.tracks.push(t);
-                } else {
-                    out.links.push(t.path);
+                match files::id(&t.path) {
+                    Ok(i) if seen.insert((i.drive, i.file)) => out.tracks.push(t),
+                    Ok(_) => out.links.push(t.path),
+                    Err(_) => out.stale.push(t.path),
                 }
             }
             _ => out.stale.push(t.path),

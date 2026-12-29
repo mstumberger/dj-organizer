@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
@@ -26,14 +25,42 @@ pub fn workers(cores: usize, available: u64) -> usize {
 /// Workers for this machine, as it is now.
 pub fn default_workers() -> usize {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let available = meminfo
+    // Unknown: room for four.
+    workers(cores, free_memory().unwrap_or(8 * PER_WORKER))
+}
+
+#[cfg(unix)]
+fn free_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo
         .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
-        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-        // Unknown: room for four.
-        .map_or(8 * PER_WORKER, |kb| kb.saturating_mul(1024));
-    workers(cores, available)
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kb = line.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+#[cfg(windows)]
+fn free_memory() -> Option<u64> {
+    let mut system = sysinfo::System::new().ok()?;
+    system.refresh_memory();
+    Some(system.available_memory()).filter(|free| *free > 0)
+}
+
+/// Files with the same number are read one after another.
+#[cfg(unix)]
+fn drive(path: &Path, _seen: &mut Vec<PathBuf>) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    path.metadata().map_or(0, |m| m.dev())
+}
+
+#[cfg(windows)]
+fn drive(path: &Path, seen: &mut Vec<PathBuf>) -> u64 {
+    let root = path.ancestors().last().unwrap_or(path);
+    let at = seen.iter().position(|d| d == root).unwrap_or_else(|| {
+        seen.push(root.to_owned());
+        seen.len() - 1
+    });
+    at as u64
 }
 
 struct Ahead {
@@ -98,9 +125,10 @@ pub fn analyze_many(
         .build()
         .map_err(|e| AnalysisError::Input(e.to_string()))?;
     let mut drives: BTreeMap<u64, Vec<(i64, PathBuf, u64)>> = BTreeMap::new();
+    let mut seen = Vec::new();
     for (id, path) in files {
-        let meta = path.metadata().ok();
-        let (drive, size) = meta.map_or((0, 0), |m| (m.dev(), m.len()));
+        let size = path.metadata().map_or(0, |m| m.len());
+        let drive = drive(&path, &mut seen);
         drives.entry(drive).or_default().push((id, path, size));
     }
     let ahead = Ahead {

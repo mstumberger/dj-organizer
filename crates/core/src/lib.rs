@@ -3,6 +3,7 @@
 mod db;
 mod key;
 mod layout;
+pub mod paths;
 mod shown;
 pub mod structure;
 pub mod wave;

@@ -5,12 +5,11 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{self, Cursor, Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{Mutex, mpsc},
 };
 
-use crate::files::{mtime_ns, open_regular, physical_drive};
+use crate::files::{drive_namer, mtime_ns, open_regular};
 
 /// Larger files are not held in memory; they are worked on by the reader itself.
 const IN_MEMORY: u64 = 128 << 20;
@@ -84,12 +83,10 @@ impl Seek for Source {
 
 /// Splits files by the physical drive they are on.
 pub fn by_drive<T>(items: Vec<T>, path: impl Fn(&T) -> &std::path::Path) -> Vec<Vec<T>> {
-    let mut names: HashMap<u64, PathBuf> = HashMap::new();
+    let mut name = drive_namer();
     let mut drives: HashMap<PathBuf, Vec<T>> = HashMap::new();
     for item in items {
-        let dev = path(&item).symlink_metadata().map_or(0, |m| m.dev());
-        let name = names.entry(dev).or_insert_with(|| physical_drive(dev));
-        drives.entry(name.clone()).or_default().push(item);
+        drives.entry(name(path(&item))).or_default().push(item);
     }
     drives.into_values().collect()
 }

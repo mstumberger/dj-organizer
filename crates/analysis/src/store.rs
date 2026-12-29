@@ -1,9 +1,8 @@
 //! The rows in `analysis`: what gets stored, what needs a look, and manual fixes.
 
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use dj_organizer_core::paths::{bytes_path as path_of, folder};
 use dj_organizer_core::rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -210,10 +209,6 @@ fn grid(
     Ok(row.optional()?.flatten())
 }
 
-fn path_of(bytes: Vec<u8>) -> PathBuf {
-    PathBuf::from(OsString::from_vec(bytes))
-}
-
 /// Library ids with their paths.
 pub type Files = Vec<(i64, PathBuf)>;
 
@@ -380,10 +375,10 @@ pub fn resolve(conn: &Connection, spec: &str) -> Result<Track, AnalysisError> {
     {
         return Ok(t.clone());
     }
-    let exact = Path::new(spec).as_os_str().as_bytes();
+    let exact = folder(spec.into());
     if let Some(t) = tracks
         .iter()
-        .find(|t| t.path.as_os_str().as_bytes() == exact)
+        .find(|t| t.path.as_os_str() == exact.as_os_str())
     {
         return Ok(t.clone());
     }
