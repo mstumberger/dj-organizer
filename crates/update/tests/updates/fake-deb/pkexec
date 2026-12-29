@@ -1,0 +1,13 @@
+#!/bin/sh
+# Instead of the password window: writes its arguments and input into the folder it is called in,
+# waits while `wait` is there, and ends with the code in `code`.
+PATH=/usr/bin:/bin
+dir=${0%/*}
+printf '%s\n' "$@" > "$dir/arguments"
+cat > "$dir/input"
+echo "output of the system"
+echo "output of the system" >&2
+n=0
+while [ -e "$dir/wait" ] && [ "$n" -lt 600 ]; do sleep 0.05; n=$((n + 1)); done
+[ -f "$dir/code" ] && exit "$(cat "$dir/code")"
+exit 0

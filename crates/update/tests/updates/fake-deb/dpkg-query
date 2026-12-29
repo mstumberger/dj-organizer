@@ -1,0 +1,13 @@
+#!/bin/sh
+# Answers from the files `state` and `owner` in the folder it is called in; `error`: exit code,
+# `hangs`: no answer.
+PATH=/usr/bin:/bin
+dir=${0%/*}
+printf '%s\n' "$*" >> "$dir/questions"
+[ -e "$dir/hangs" ] && exec sleep 30
+case "$1" in
+  -W) cat "$dir/state" ;;
+  -S) cat "$dir/owner" ;;
+esac
+[ -f "$dir/error" ] && exit "$(cat "$dir/error")"
+exit 0

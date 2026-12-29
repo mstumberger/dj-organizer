@@ -1,0 +1,13 @@
+#!/bin/sh
+# Instead of installing: writes the environment, the rights of the folder, the sum of the package (the
+# last argument) and the arguments.
+for file; do :; done
+{
+  echo "$DEBIAN_FRONTEND"
+  stat -c %a "${file%/*}"
+  umask
+  sha256sum "$file" | cut -d' ' -f1
+  printf '%s\n' "$@"
+} > "$DJ_ORGANIZER_APT_LOG"
+[ -f "$DJ_ORGANIZER_APT_LOG.code" ] && exit "$(cat "$DJ_ORGANIZER_APT_LOG.code")"
+exit 0
