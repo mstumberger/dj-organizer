@@ -1,6 +1,8 @@
 //! Export to a CDJ stick through the separate program `dj-organizer-cdj`, checked afterwards with
 //! rekordcrate, which shares no code with it.
 
+mod cues;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
@@ -14,7 +16,12 @@ use std::{
 
 use anyhow::{Context, anyhow, bail, ensure};
 use binrw::BinRead;
-use dj_organizer_core::{CamelotKey, Library, Mode, rusqlite::params};
+use dj_organizer_analysis::cues as library_cues;
+use dj_organizer_core::{
+    CamelotKey, Library, Mode,
+    rusqlite::{Connection, params},
+    structure::Mark,
+};
 use rekordcrate::{
     anlz::{ANLZ, Content},
     pdb::{self, DatabaseType, io::Database},
@@ -30,12 +37,23 @@ const DATABASE_DIR: &str = "PIONEER/rekordbox";
 const SPARE: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JobCue {
+    /// 0 to 7 for the pads A to H.
+    pub slot: u8,
+    pub position_ms: u32,
+    pub name: String,
+    /// 0xRRGGBB
+    pub color: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct JobTrack {
     pub path: PathBuf,
     pub bpm: f64,
     /// Classic name, for example `F#m`.
     pub key: Option<String>,
     pub first_beat_ms: f64,
+    pub cues: Vec<JobCue>,
     #[serde(skip)]
     pub size: u64,
     #[serde(skip)]
@@ -79,7 +97,7 @@ pub fn plan(library: &Library, names: &[String]) -> anyhow::Result<Job> {
     let mut problems = Vec::new();
     let mut positions: HashMap<i64, usize> = HashMap::new();
     let mut seen = HashSet::new();
-    let (mut review, mut keyless) = (0, 0);
+    let (mut review, mut keyless, mut cueless) = (0, 0, 0);
     let mut query = library.conn().prepare(
         "SELECT f.id, f.path, f.state, COALESCE(f.duration_ms, 0), a.bpm, a.first_beat_ms, a.key,
                 a.review_reason IS NOT NULL
@@ -117,7 +135,10 @@ pub fn plan(library: &Library, names: &[String]) -> anyhow::Result<Job> {
                 row.get(5)?,
                 key,
             ) {
-                Ok(t) => {
+                Ok(mut t) => {
+                    t.cues = cues_of(library.conn(), id)?;
+                    let analysed = library_cues::load_structure(library.conn(), id)?.is_some();
+                    cueless += usize::from(t.cues.is_empty() && !analysed);
                     review += usize::from(row.get::<_, bool>(7)?);
                     keyless += usize::from(t.key.is_none());
                     positions.insert(id, job.tracks.len());
@@ -151,7 +172,32 @@ pub fn plan(library: &Library, names: &[String]) -> anyhow::Result<Job> {
             "{keyless} tracks have no key here, dj-usb-tkit's detected key is used"
         ));
     }
+    if cueless > 0 {
+        job.notes.push(format!(
+            "{cueless} of {} tracks go without cues: they were analysed before cues existed. \
+             Analyse new tracks adds them, then export again",
+            job.tracks.len()
+        ));
+    }
     Ok(job)
+}
+
+/// The cues of a track. They are on the players' timeline, as the grid.
+fn cues_of(conn: &Connection, id: i64) -> anyhow::Result<Vec<JobCue>> {
+    const PLAIN: u32 = 0x6f_c3_ff;
+    let cues = library_cues::load(conn, id)?;
+    let cues = cues.list().iter().map(|c| JobCue {
+        slot: c.slot,
+        position_ms: (c.at * 1000.0).round() as u32,
+        name: c
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect(),
+        color: c.color.unwrap_or(c.kind.map_or(PLAIN, Mark::color)),
+    });
+    Ok(cues.collect())
 }
 
 fn track(
@@ -201,6 +247,7 @@ fn track(
         bpm,
         key,
         first_beat_ms,
+        cues: Vec::new(),
         size: meta.len(),
         duration_ms,
     })
@@ -342,6 +389,17 @@ struct EdbDump {
     playlists: Vec<EdbPlaylist>,
     tracks: Vec<EdbTrack>,
     warnings: Vec<String>,
+    /// Cues that were set on a player and stay.
+    kept: Vec<Kept>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+struct Kept {
+    /// Position in [`Job::tracks`].
+    track: usize,
+    /// 0 for a memory cue, 1 to 8 for the pads A to H.
+    pad: u32,
+    position_ms: u32,
 }
 
 #[derive(Deserialize)]
@@ -437,6 +495,7 @@ fn verify(
     job: &Job,
     before: Option<&Before>,
     edb: &Stick,
+    kept: &[Kept],
 ) -> anyhow::Result<Vec<String>> {
     let pdb = read_pdb(mount)?;
     let mut problems = Vec::new();
@@ -466,7 +525,8 @@ fn verify(
         if let Ok((_, entries)) = find(&pdb, &playlist.name) {
             for (entry, &at) in entries.iter().zip(&playlist.tracks) {
                 let Some(entry) = entry else { continue };
-                if let Err(e) = check_files(mount, entry, &job.tracks[at]) {
+                let kept: Vec<_> = kept.iter().filter(|k| k.track == at).collect();
+                if let Err(e) = check_files(mount, entry, &job.tracks[at], &kept) {
                     problems.push(format!("{:?}: {e:#}", job.tracks[at].path));
                 }
             }
@@ -563,7 +623,12 @@ fn check_others(
     problems.extend(extra.map(|k| format!("{db}: unexpected playlist {:?}", k.1)));
 }
 
-fn check_files(mount: &Path, entry: &StickTrack, track: &JobTrack) -> anyhow::Result<()> {
+fn check_files(
+    mount: &Path,
+    entry: &StickTrack,
+    track: &JobTrack,
+    kept: &[&Kept],
+) -> anyhow::Result<()> {
     let size = file_size(mount, &entry.path);
     ensure!(
         size == Some(track.size),
@@ -571,10 +636,8 @@ fn check_files(mount: &Path, entry: &StickTrack, track: &JobTrack) -> anyhow::Re
         track.size
     );
     let dat = on_stick(mount, &entry.analysis).context("no analysis file")?;
-    ensure!(
-        dat.with_extension("EXT").is_file(),
-        "the .EXT analysis file is missing"
-    );
+    let extended =
+        fs::read(dat.with_extension("EXT")).context("the .EXT analysis file is missing")?;
     let bytes = fs::read(&dat).with_context(|| entry.analysis.clone())?;
     let beats = catch_unwind(AssertUnwindSafe(|| beatgrid(&bytes)))
         .unwrap_or_else(|_| Err(anyhow!("damaged analysis file")))?;
@@ -582,7 +645,7 @@ fn check_files(mount: &Path, entry: &StickTrack, track: &JobTrack) -> anyhow::Re
         grid_matches(&beats, track),
         "beat 1 or the tempo is not where dj-organizer put it"
     );
-    Ok(())
+    cues::check(&bytes, &extended, &track.cues, kept)
 }
 
 /// (number in the bar, tempo x 100, ms)
@@ -772,7 +835,10 @@ impl Bridge {
         let mut dump = self.run(&request, progress).with_context(hint)?;
         let mut notes = job.notes.clone();
         notes.append(&mut dump.warnings);
-        notes.extend(verify(mount, job, before.as_ref(), &dump.stick()?).with_context(hint)?);
+        let kept = std::mem::take(&mut dump.kept);
+        notes.extend(cues::notes(&kept, job));
+        let verified = verify(mount, job, before.as_ref(), &dump.stick()?, &kept);
+        notes.extend(verified.with_context(hint)?);
         Ok(Report {
             playlists: job.playlists.len(),
             tracks: job.tracks.len(),

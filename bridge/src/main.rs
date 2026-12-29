@@ -4,6 +4,7 @@
 //! `{"event":"progress"}`, then exactly one `{"event":"result"}` or `{"event":"error"}`.
 //! It is a program of its own because dj-usb-tkit is AGPL.
 
+mod cues;
 mod export;
 mod grid;
 mod read;
@@ -52,6 +53,20 @@ pub struct Track {
     /// Beat 1 of a bar on the players' timeline, on which the LAME header frame of an MP3 is
     /// 26 ms of silence. It is written as given.
     pub first_beat_ms: f64,
+    #[serde(default)]
+    pub cues: Vec<Cue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cue {
+    /// 0 to 7 for the pads A to H.
+    pub slot: u8,
+    /// On the same line as `first_beat_ms`.
+    pub position_ms: u32,
+    pub name: String,
+    /// 0xRRGGBB; players only know eight colours, the nearest is taken.
+    pub color: u32,
 }
 
 pub type Res<T> = Result<T, String>;
@@ -76,8 +91,9 @@ fn run() -> Res<impl Serialize> {
     let request = serde_json::from_reader(std::io::stdin().lock()).map_err(text)?;
     match request {
         Request::Export(r) => {
-            let warnings = export::export(&r)?;
-            read::read(&r.mount, &r.data_dir, warnings)
+            let (warnings, kept) = export::export(&r)?;
+            let stick = read::read(&r.mount, &r.data_dir, warnings)?;
+            Ok(read::Stick { kept, ..stick })
         }
         Request::Read { mount, data_dir } => read::read(&mount, &data_dir, Vec::new()),
     }

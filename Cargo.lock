@@ -1167,6 +1167,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "binrw",
+ "dj-organizer-analysis",
  "dj-organizer-core",
  "rekordcrate",
  "serde",
