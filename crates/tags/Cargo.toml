@@ -1,0 +1,20 @@
+[package]
+name = "dj-organizer-tags"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dj-organizer-core.workspace = true
+dj-organizer-export.workspace = true
+dj-organizer-scan.workspace = true
+# The names of the numbered ID3v1 genres.
+lofty.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

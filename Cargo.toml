@@ -16,6 +16,7 @@ dj-organizer-scan = { path = "crates/scan" }
 dj-organizer-dedupe = { path = "crates/dedupe" }
 dj-organizer-analysis = { path = "crates/analysis" }
 dj-organizer-setbuild = { path = "crates/setbuild" }
+dj-organizer-tags = { path = "crates/tags" }
 dj-organizer-usb = { path = "crates/usb" }
 dj-organizer-export = { path = "crates/export" }
 dj-organizer-player = { path = "crates/player" }

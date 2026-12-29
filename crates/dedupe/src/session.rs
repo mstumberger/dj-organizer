@@ -107,6 +107,7 @@ impl Session {
         let lib = Library::open(&db)?;
         dj_organizer_scan::prepare(lib.conn())?;
         playlists::prepare(lib.conn())?;
+        dj_organizer_tags::prepare(lib.conn())?;
         let mut s = Self {
             lib,
             layout,
@@ -250,6 +251,7 @@ impl Session {
         store::set_path(&tx, m.file, &m.to, state, mtime)?;
         if let Some(k) = m.keeper {
             playlists::repoint(&tx, run, m.file, k)?;
+            dj_organizer_tags::follow(&tx, m.file, k)?;
         }
         Ok(tx.commit()?)
     }

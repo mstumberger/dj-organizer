@@ -16,6 +16,7 @@ dj-organizer-scan.workspace = true
 dj-organizer-dedupe.workspace = true
 dj-organizer-analysis.workspace = true
 dj-organizer-setbuild.workspace = true
+dj-organizer-tags.workspace = true
 dj-organizer-usb.workspace = true
 dj-organizer-export.workspace = true
 
