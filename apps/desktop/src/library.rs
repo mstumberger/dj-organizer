@@ -23,7 +23,7 @@ use dj_organizer_scan::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{App, Progress, Report, lines, show_path};
+use crate::{App, Progress, Report, cues, lines, locked, show_path};
 
 #[derive(Deserialize)]
 pub(crate) struct ScanArgs {
@@ -179,6 +179,8 @@ pub(crate) struct Row {
     pub manual: bool,
     /// The small waveform as hex text, four bytes a column; only for the rows of the table.
     pub wave: Option<String>,
+    /// How many cue points; only for the rows of the table.
+    pub cues: Option<i64>,
 }
 
 const ROWS: &str = "SELECT f.id, f.path, f.artist, f.title, f.duration_ms, a.bpm, a.key,
@@ -218,6 +220,7 @@ fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         review: r.get(9)?,
         manual: r.get(10)?,
         wave: None,
+        cues: None,
     })
 }
 
@@ -249,6 +252,7 @@ fn row(conn: &Connection, id: i64) -> anyhow::Result<Option<Row>> {
         row.energy = Some(1 + (9.0 * rank).round() as i64);
     }
     add_waves(conn, std::slice::from_mut(&mut row))?;
+    add_cues(conn, std::slice::from_mut(&mut row))?;
     Ok(Some(row))
 }
 
@@ -270,6 +274,17 @@ fn add_waves(conn: &Connection, rows: &mut [Row]) -> anyhow::Result<()> {
             }
             row.wave = Some(hex);
         }
+    }
+    Ok(())
+}
+
+fn add_cues(conn: &Connection, rows: &mut [Row]) -> anyhow::Result<()> {
+    if !analysis::cues::has_cues(conn)? {
+        return Ok(());
+    }
+    let mut q = conn.prepare_cached("SELECT count(*) FROM cues WHERE file_id = ?1")?;
+    for row in rows {
+        row.cues = Some(q.query_row([row.id], |r| r.get(0))?);
     }
     Ok(())
 }
@@ -383,6 +398,7 @@ impl App {
             .take(a.limit.min(500))
             .collect();
         add_waves(&conn, &mut page)?;
+        add_cues(&conn, &mut page)?;
         Ok(json!({"total": total, "rows": page}))
     }
 
@@ -464,6 +480,10 @@ impl App {
             analysis::set_key(&tx, a.id, key)?;
         }
         tx.commit()?;
+        if moves_grid {
+            let (db, new) = (self.layout().database(), cues::stored(conn, a.id));
+            locked(&self.desk.cues).renewed(&db, a.id, new);
+        }
         Ok(json!(row(conn, a.id)?))
     }
 
@@ -522,6 +542,8 @@ impl App {
                                     )
                                     .optional()?;
                                 self.desk.analysed(&db, id, found);
+                                let new = cues::stored(conn, id);
+                                locked(&self.desk.cues).renewed(&db, id, new);
                             }
                             Err(e) => {
                                 failed.push(json!({"file": name, "why": lines(&e.to_string())}));

@@ -93,6 +93,8 @@ fn part(name: &str) -> Option<(usize, Part)> {
             Press(match action {
                 "jump" if v.abs() <= 64.0 => Action::Jump(v),
                 "loop" if (0.03..=64.0).contains(&v) => Action::Loop(v),
+                // The pads of the cues, 1 to 8.
+                "cue" if (1.0..=8.0).contains(&v) && v.fract() == 0.0 => Action::Pad(v as u8 - 1),
                 "loop_move" if v.abs() == 1.0 => Action::LoopMove(v),
                 "grid_shift" if v.abs() <= 1000.0 => Action::GridShift(v),
                 "grid_bpm" if v.abs() <= 10.0 => Action::GridBpm(v),
@@ -101,6 +103,11 @@ fn part(name: &str) -> Option<(usize, Part)> {
         }
     };
     Some((d, found))
+}
+
+#[cfg(test)]
+pub(crate) fn is_part(name: &str) -> bool {
+    part(name).is_some()
 }
 
 /// A knob for a knob, a button for a button.
@@ -345,6 +352,7 @@ impl App {
     /// What has to be done now and then without the page.
     pub(crate) fn tick(&self, look_for_controllers: bool) {
         self.save_grids(false);
+        self.save_cues(false);
         if let Err(e) = locked(&self.desk.hands).learn(Instant::now()) {
             self.desk.say(lines(&format!("{e:#}")));
         }

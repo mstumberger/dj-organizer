@@ -2,6 +2,7 @@
 //! Nothing here takes the `job` lock or keeps the library open while decoding.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::{
     App,
+    cues::{self, Of},
     desk::{Action, ChoicesArgs, Desk},
     lines, locked, read_only,
 };
@@ -89,6 +91,10 @@ pub(crate) struct MixArgs {
     /// Play the tracks in full, not only around the transitions.
     #[serde(default)]
     whole: bool,
+    /// Seconds the set plays each track, and tracks with a time of their own.
+    each: Option<f64>,
+    #[serde(default)]
+    times: HashMap<i64, f64>,
 }
 
 #[derive(Deserialize)]
@@ -112,7 +118,7 @@ fn load(
     db: &Path,
     id: i64,
     stop: &AtomicBool,
-) -> anyhow::Result<Arc<Track>> {
+) -> anyhow::Result<Track> {
     let _reading = locked(&files.reading);
     ensure!(!files.moving.load(SeqCst), MOVING);
     let conn = read_only(db)?.context("There is no library yet.")?;
@@ -131,6 +137,7 @@ fn load(
             },
         )
         .optional()?;
+    let stored = cues::stored(&conn, id);
     drop(conn);
     let (path, state, bpm, first) = row.context("This track is not in the library any more.")?;
     match state.as_str() {
@@ -154,14 +161,15 @@ fn load(
         .and_then(|(bpm, first)| Grid::new(bpm, (first - shift) / 1000.0));
     let on_deck = (0..2).any(|d| desk.player.on_deck(d).is_some_and(|(_, t)| t.id == id));
     // A correction may not be in the library yet.
-    let grid = locked(&desk.grids).loaded(db, id, &bytes, shift, grid, on_deck);
-    Ok(Arc::new(Track::new(
-        id,
-        sound.frames,
-        sound.rate,
-        grid,
-        sound.cut,
-    )))
+    let used = locked(&desk.grids).loaded(db, id, &bytes, shift, grid, on_deck);
+    let mut track = Track::new(id, sound.frames, sound.rate, used, sound.cut);
+    let of = Of {
+        db,
+        path: &bytes,
+        shift: shift / 1000.0,
+    };
+    track.marks = locked(&desk.cues).loaded(&of, &track, stored, used == grid);
+    Ok(track)
 }
 
 struct Set {
@@ -169,6 +177,8 @@ struct Set {
     desk: Arc<Desk>,
     db: PathBuf,
     ids: Vec<i64>,
+    each: Option<f64>,
+    times: HashMap<i64, f64>,
 }
 
 impl TrackSource for Set {
@@ -176,8 +186,12 @@ impl TrackSource for Set {
         self.ids.len()
     }
     fn load(&mut self, i: usize, stop: &AtomicBool) -> Result<Arc<Track>, String> {
-        load(&self.files, &self.desk, &self.db, self.ids[i], stop)
-            .map_err(|e| lines(&format!("{e:#}")))
+        let id = self.ids[i];
+        let mut track = load(&self.files, &self.desk, &self.db, id, stop)
+            .map_err(|e| lines(&format!("{e:#}")))?;
+        let wish = self.times.get(&id).copied().or(self.each);
+        track.marks.wish = wish.filter(|s| s.is_finite() && *s > 0.0);
+        Ok(Arc::new(track))
     }
 }
 
@@ -203,7 +217,7 @@ impl App {
         )?;
         // Something else was asked for while this one was decoding.
         if self.files.asked[d].load(SeqCst) == ticket {
-            self.player.load(d, &track).map_err(said)?;
+            self.player.load(d, &Arc::new(track)).map_err(said)?;
         }
         Ok(self.player_view())
     }
@@ -280,10 +294,12 @@ impl App {
         let v = self.player.view();
         let decks = [0, 1].map(|i| {
             let d = &v.decks[i];
-            let (changed, saved) = match self.player.on_deck(i) {
-                Some((_, t)) => locked(&self.desk.grids).state(t.id),
+            let on = self.player.on_deck(i).map(|(_, t)| t.id);
+            let (changed, saved) = match on {
+                Some(id) => locked(&self.desk.grids).state(id),
                 None => (false, true),
             };
+            let cues = on.map_or(0, |id| locked(&self.desk.cues).revision(id));
             json!({
                 "serial": d.serial,
                 "seconds": d.seconds,
@@ -305,6 +321,7 @@ impl App {
                 "grid_changed": changed,
                 "grid_saved": saved,
                 "taps": self.desk.tapped(i),
+                "cues": cues,
             })
         });
         let mix = v.mix.map(|m| {
@@ -318,6 +335,7 @@ impl App {
                 "beats": m.beats,
                 "seconds": m.seconds,
                 "note": m.note,
+                "used": m.used,
                 "phase": m.phase,
                 "skipped": m.skipped.iter()
                     .map(|(i, why)| json!({"place": i + 1, "why": why})).collect::<Vec<_>>(),
@@ -356,6 +374,8 @@ impl App {
             desk: self.desk.clone(),
             db: self.layout().database(),
             ids: a.ids,
+            each: a.each,
+            times: a.times,
         };
         self.player
             .start_mix(Box::new(set), a.from, a.whole)

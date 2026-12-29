@@ -53,7 +53,7 @@ function exportBox(drives, lists, look) {
     }
     const yes = await confirm('Write to the stick?', [
       `${count(ids.length, 'playlist')} and their tracks are copied to ${to.value}.`,
-      'The stick\'s databases are rewritten; a copy of the old ones is kept in the master folder. Other playlists on the stick stay.',
+      'The stick\'s databases are rewritten; a copy of the old ones is kept in the master folder. Other playlists on the stick stay, and so do cues that were set on a player.',
       'This takes a while. Do not unplug the stick.',
     ], 'Write the stick');
     if (!yes) return;
@@ -66,7 +66,7 @@ function exportBox(drives, lists, look) {
     ].join('\n'), 'note');
     look();
   };
-  box.append(choose, h('div', { class: 'row' },
+  box.append(choose, h('p', { class: 'dim' }, 'Cues go along on their pads A to H. A cue has no length on the stick: loops stay in this app.'), h('div', { class: 'row' },
     h('label', { class: 'check' }, 'Stick', to),
     h('button', { type: 'button', class: 'primary', onclick: run }, 'Export...')));
   return box;

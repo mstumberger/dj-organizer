@@ -16,6 +16,16 @@
 #decks button[aria-pressed=true]:not(.c-name) { background: #3a3020; border-color: var(--accent); color: var(--accent); }
 
 .wave { height: var(--wave); }
+/* Thin, above the waveform: what is beat, break, intro and outro. */
+.parts { display: block; width: 100%; height: 5px; margin-bottom: 1px; }
+.pads { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 0.2rem; }
+#decks .pad { display: flex; gap: 0.2rem; min-width: 0; padding: 0.05rem 0.2rem; font-size: 12px; border-bottom: 3px solid var(--cue); color: var(--dim); }
+#decks .pad.filled { color: var(--text); }
+.pad span { overflow: hidden; white-space: nowrap; }
+/* Found by the analysis, not set by hand. */
+.pad.auto span { font-style: italic; }
+.color { width: 1.6rem; height: 1.6rem; padding: 0; }
+
 .detail { position: relative; height: var(--detail); background: var(--bg); }
 .detail canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
 .zoom { position: absolute; right: 3px; bottom: 3px; display: flex; gap: 3px; }
@@ -118,6 +128,11 @@ fieldset:disabled .c-turn { cursor: default; }
   .deck .buttons button { padding: 0.3rem 0.6rem; font-size: 15px; }
   .gridrow button { padding: 0.15rem 0.5rem; font-size: 14px; }
   .decks-body { gap: 1.2rem; }
+}
+@media (max-width: 1699px) {
+  /* Where a mix goes out and comes in has to be readable: two small lines, as high as the buttons. */
+  #decks .decks-head .status { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; font-size: 11px; line-height: 1.25; }
+  #decks .pad { font-size: 11px; }
 }
 @media (max-width: 1199px) {
   /* The track's own tempo is in the library too. */

@@ -257,6 +257,9 @@ export function detail(index, { label, get, shift, locked }) {
   let wanted = [];
   let version = 0;
   let pending = 0;
+  /** Points with `at`, `color` and `flag`, and a number that changes with them. */
+  let cues = [];
+  let cueKey = 0;
   let racing = false;
   /** What the picture on the screen was made of. */
   let drawn = '';
@@ -388,7 +391,7 @@ export function detail(index, { label, get, shift, locked }) {
     const wait = view.playing && !document.hidden ? next : 0;
     const place = Math.round(now / f - from);
     const { loop, loop_in: start, bpm, first_beat: one } = view;
-    const picture = [key, from, place, version, width, height, info.serial, bpm, one, pending, start, loop?.start, loop?.end, loop?.on].join();
+    const picture = [key, from, place, version, width, height, info.serial, bpm, one, pending, cueKey, start, loop?.start, loop?.end, loop?.on].join();
     if (picture === drawn) return wait;
     drawn = picture;
     const at = ((from % wide) + wide) % wide;
@@ -429,18 +432,25 @@ export function detail(index, { label, get, shift, locked }) {
       }
       mark(c, x(first), '1', '#ffffff', unit);
     }
+    for (const { at: seconds, color, flag } of cues) {
+      const at = x(seconds);
+      if (at < -200 * unit || at > width) continue;
+      c.fillStyle = color;
+      c.fillRect(at, 0, 2 * unit, height);
+      mark(c, at, flag, color, unit, 12 * unit, 4 + 6.2 * flag.length);
+    }
     c.fillStyle = '#ff5a4d';
     c.fillRect(place - unit, 0, 2 * unit, height);
   }
 
-  /** A small flag at the top; also the place for cue points. */
-  function mark(c, at, text, color, unit) {
-    if (at < -20 * unit || at > canvas.width) return;
+  /** A small flag, `top` pixels from the top. */
+  function mark(c, at, text, color, unit, top = 0, wide = 10) {
+    if (at < -wide * unit || at > canvas.width) return;
     c.fillStyle = color;
-    c.fillRect(at, 0, 10 * unit, 11 * unit);
+    c.fillRect(at, top, wide * unit, 11 * unit);
     c.fillStyle = EMPTY;
     c.font = `bold ${10 * unit}px sans-serif`;
-    c.fillText(text, at + 2 * unit, 9 * unit);
+    c.fillText(text, at + 2 * unit, top + 9 * unit);
   }
 
   el.addEventListener('wheel', (e) => {
@@ -512,6 +522,11 @@ export function detail(index, { label, get, shift, locked }) {
       follow.hidden = true;
       shown.key = '';
       if (!touched) eight(false);
+      redraw();
+    },
+    cues(next) {
+      cues = next;
+      cueKey += 1;
       redraw();
     },
     show(next) {

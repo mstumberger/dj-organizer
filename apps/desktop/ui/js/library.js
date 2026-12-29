@@ -160,7 +160,7 @@ function table(box) {
   const found = h('span', { class: 'dim', role: 'status' });
   const columns = [
     ['review', 'Check'], ['artist', 'Artist'], ['title', 'Title'], [null, 'Waveform'], ['bpm', 'BPM'],
-    ['key', 'Key'], ['energy', 'Energy'], [null, 'Length'], [null, 'Deck'],
+    ['key', 'Key'], ['energy', 'Energy'], [null, 'Cues'], [null, 'Length'], [null, 'Deck'],
   ];
   const head = h('div', { class: 'tr head', role: 'row' });
   const spacer = h('div', { class: 'spacer' });
@@ -234,6 +234,7 @@ function table(box) {
       h('div', { class: 'num' }, row.bpm?.toFixed(2) ?? '-'),
       h('div', {}, keyChip(row.key, row.key_source, row.guess)),
       h('div', {}, energy(row.energy)),
+      h('div', { class: 'num' }, row.cues || '-'),
       h('div', { class: 'num' }, minutes(row.seconds)),
       h('div', { class: 'actions' }, deckButtons(row, -1), more));
     drawn.set(row, el);

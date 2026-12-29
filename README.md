@@ -42,6 +42,15 @@ Only `purge` deletes music. Only `format` erases a drive, after you type its nam
 The mixer is at the bottom of the window: A and B at a track load it on one of two decks, and Preview mix plays how the tracks of a set or playlist go into
 each other. Playing never changes a file. A track takes 10 MB of memory a minute; of a very long one only the first 20 minutes or so are loaded.
 
+Under each waveform are eight cue pads: press one to go there, an empty one to set a cue, right-click for its name, colour, a loop or Delete. The analysis finds
+the parts of a track (intro, beat, breaks, outro) and sets Mix in, Drop, Break and Mix out by itself; it never touches a cue of yours, and says so when it is not
+sure. The preview comes in at Mix in and leaves inside a part with the beat, so long intros and outros are skipped. Right-click a cue and choose Use as Mix in
+or Use as Mix out to have it exactly there.
+
+An export puts the cues on the stick, on the same pads with name and the nearest of the players' eight colours, and as memory cues. A, B and C are Mix in, Drop and
+Mix out, because older players show no more. Loops stay in the app. A cue that was set on a player stays there, and the export says so; which cues are
+dj-organizer's own is kept on the stick in `.dj-organizer/cues.json`. A cue of the library that was deleted on the player comes back with the next export.
+
 Turn the wheel over a knob or fader, or drag it; Shift makes fine steps and a double-click puts it back. The zoomed waveform goes from the whole track to
 single samples. Loops, a beat grid that you correct while it plays (saved in the library as set by hand), and the length and shape of the transitions of a preview are
 there too. Right-click a control and choose MIDI Learn to move it with a controller; what it learns is in `~/.config/dj-organizer/midi.json`. The page's own tests:
@@ -49,7 +58,7 @@ there too. Right-click a control and choose MIDI Learn to move it with a control
 
 The Set builder takes only tracks with the tags you choose, never those with a tag you leave out, and can stay within playlists or avoid ones already played. Tags are
 suggested from genres and folder names and count only after you accept them. Draw the BPM and energy you want over the set, say how long you plan to play
-each track (60 minutes at 3:00 is 20 tracks; the player does not follow this time yet), keep the tracks you like and change the others. A saved set is an ordinary playlist that can be opened and changed again.
+each track (60 minutes at 3:00 is 20 tracks; Preview mix follows it), keep the tracks you like and change the others. A saved set is an ordinary playlist that can be opened and changed again.
 Swap and Add open a search over all tracks: type words in any order, Enter takes one, Shift+Enter plays it on a free deck. Tracks that fit come first, the others say
 why not. Drag tracks by their number, or a search result onto a track or between two. Remove, or Delete on the selected tracks, takes them out of this set only: no file is deleted, and they stay out when you change the others, until you add them again. Open starts from any playlist, and Import playlist file from an .m3u or .m3u8;
 both stay as they are until you save over them. Without a start and end BPM a steady rise goes evenly through the tempos of your tracks.
