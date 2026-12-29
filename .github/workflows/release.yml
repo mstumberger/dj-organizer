@@ -84,8 +84,19 @@ jobs:
     env:
       # the C runtime is linked in, so the programs need no redistributable package
       RUSTFLAGS: -C target-feature=+crt-static
+      # the OpenSSL inside the bridge is built from source; the Perl of Git lacks modules for it
+      PERL: C:\Strawberry\perl\bin\perl.exe
+    # as in check.yml: the folder of Git's bash has a link.exe and a perl of its own
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
+      - name: NASM for OpenSSL and AWS-LC
+        run: |
+          choco install nasm --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -104,7 +115,6 @@ jobs:
           cp target/x86_64-pc-windows-msvc/release/dj-organizer-desktop.exe programs/
           cp bridge/target/x86_64-pc-windows-msvc/release/dj-organizer-cdj.exe programs/
       - name: Build the installer
-        shell: pwsh
         run: packaging/windows/build-installer.ps1 programs out
       - uses: actions/upload-artifact@v4
         with:
