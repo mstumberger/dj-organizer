@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use dj_organizer_core::rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use dj_organizer_core::{CamelotKey, wave::Column};
+use dj_organizer_core::{CamelotKey, ShownName, shown_name, wave::Column};
 
 use crate::keys::KeySource;
 use crate::{AnalysisError, Both, Expected, Loudness, WAVE_BYTES};
@@ -262,19 +262,22 @@ impl Track {
         self.key_trusted
     }
 
-    /// Artist and title, or the file name, safe to print.
+    /// What it is called on screen; from the file name when the file has no title.
+    pub fn shown(&self) -> ShownName {
+        shown_name(&self.path, &self.artist, &self.title)
+    }
+
+    /// [`Self::shown`] in one line, safe to print.
     pub fn name(&self) -> String {
-        let name = if self.title.is_empty() {
-            self.path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        } else if self.artist.is_empty() {
-            self.title.clone()
-        } else {
-            format!("{} - {}", self.artist, self.title)
-        };
-        crate::clean(&name)
+        crate::clean(&self.shown().to_string())
+    }
+
+    /// Who made it: the artist in the file, or else the one its name gives.
+    pub fn known_artist(&self) -> String {
+        if self.artist.trim().is_empty() {
+            return self.shown().artist;
+        }
+        self.artist.clone()
     }
 }
 
@@ -649,6 +652,20 @@ mod tests {
     }
 
     /// What earlier versions stored: keys from tags and rekordbox, and another meaning of confidence.
+    #[test]
+    fn a_track_without_a_title_is_named_after_its_file() {
+        let lib = library();
+        lib.conn()
+            .execute(
+                "INSERT INTO files(id, path, size, mtime_ns) VALUES (77, ?1, 1, 1)",
+                [b"/x/01 - DYEN - Break\x1bdown [www.slider.kz].mp3".as_slice()],
+            )
+            .unwrap();
+        let t = resolve(lib.conn(), "77").unwrap();
+        assert_eq!(t.name(), "DYEN - Break?down");
+        assert_eq!((t.artist.as_str(), t.title.as_str()), ("", ""));
+    }
+
     #[test]
     fn older_rows_are_analysed_again_and_give_way_to_our_key() {
         let lib = library();

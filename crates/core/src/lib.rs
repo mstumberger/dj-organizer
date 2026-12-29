@@ -3,12 +3,14 @@
 mod db;
 mod key;
 mod layout;
+mod shown;
 pub mod wave;
 
 pub use db::{Library, SCHEMA_VERSION};
 pub use key::{CamelotKey, KeyParseError, Mode};
 pub use layout::MasterLayout;
 pub use rusqlite;
+pub use shown::{ShownName, shown_name};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
