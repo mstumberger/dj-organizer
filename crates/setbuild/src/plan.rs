@@ -1,6 +1,6 @@
 //! The request, checked and worked out for every place of the set.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dj_organizer_core::{CamelotKey, Mode};
 
@@ -25,6 +25,8 @@ pub(crate) struct Plan<'a> {
     /// The middle of each position, 0 to 1.
     pub at: Vec<f64>,
     pub wish_bpm: Option<Vec<f64>>,
+    /// The BPM a steady rise aims at in each place, where its ends are not both given.
+    pub line: Option<Vec<f64>>,
     pub wish_energy: Option<Vec<f64>>,
     /// Energy rank to aim at.
     pub target: Vec<f64>,
@@ -120,7 +122,58 @@ pub(crate) fn locks(n: usize, opts: &Options) -> Result<BTreeMap<usize, i64>, Bu
     Ok(locks)
 }
 
+/// The first and last BPM a steady rise aims at: what was asked for, and the pool where nothing was. It
+/// stays within tempos that allowed steps can go through, and rises no faster than they can. None for a
+/// drawn curve.
+pub fn rise(tracks: &[Track], opts: &Options) -> Option<(f64, f64)> {
+    if !opts.wish.bpm.is_empty() {
+        return None;
+    }
+    if let (Some(a), Some(b)) = (opts.start_bpm, opts.end_bpm) {
+        return Some((a, b));
+    }
+    let pool = usable(tracks);
+    let n = number_of_tracks(&pool, opts).ok()?;
+    let step = 1.0 + opts.max_step / 100.0;
+    let mut bpm: Vec<f64> = pool.iter().map(|t| t.bpm).collect();
+    bpm.sort_by(f64::total_cmp);
+    // The slowest and fastest few are often read at half or double tempo.
+    let part = |f: f64| (bpm.len() as f64 * f) as usize;
+    let usual = bpm.get(part(0.05)..=part(0.95))?;
+    let stretches: Vec<&[f64]> = usual.chunk_by(|a, b| *b <= a * step + EPS).collect();
+    // The first track that has its place says where the set is, as a start does.
+    let placed = locks(n, opts).ok()?.into_values().next();
+    let placed = placed.and_then(|id| pool.iter().find(|t| t.id == id).map(|t| t.bpm));
+    let stretch = match (opts.start_bpm.or(placed), opts.end_bpm) {
+        (Some(from), _) => stretches.iter().find(|s| s[s.len() - 1] >= from),
+        (None, Some(to)) => stretches.iter().rev().find(|s| s[0] <= to),
+        (None, None) => stretches.iter().rev().max_by_key(|s| s.len()),
+    };
+    let ends = stretch.map(|s| (s[0], s[s.len() - 1]));
+    let a = match (opts.start_bpm, opts.end_bpm, ends) {
+        (Some(a), ..) => a,
+        (None, Some(b), None) => b,
+        (None, end, Some((low, _))) => end.map_or(low, |b| b.min(low)),
+        (None, None, None) => return placed.map(|p| (p, p)),
+    };
+    // A little slower than the steps allow leaves a choice of tracks.
+    let most = a * (1.0 + 0.8 * (step - 1.0)).powi(n.min(10_000) as i32 - 1);
+    let b = opts
+        .end_bpm
+        .unwrap_or_else(|| ends.map_or(a, |e| e.1).max(a).min(most));
+    Some((a, b))
+}
+
 pub(crate) fn plan<'a>(tracks: &'a [Track], opts: &'a Options) -> Result<Plan<'a>, BuildError> {
+    plan_beside(tracks, &HashSet::new(), opts)
+}
+
+/// `outside` are tracks that are looked at but are no part of the pool: energy is ranked without them.
+pub(crate) fn plan_beside<'a>(
+    tracks: &'a [Track],
+    outside: &HashSet<i64>,
+    opts: &'a Options,
+) -> Result<Plan<'a>, BuildError> {
     let pool = usable(tracks);
     let positive = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && v > 0.0);
     if !(opts.max_step.is_finite() && opts.max_step >= 0.0 && opts.max_step <= 100.0)
@@ -232,7 +285,7 @@ pub(crate) fn plan<'a>(tracks: &'a [Track], opts: &'a Options) -> Result<Plan<'a
         }
     }
     Ok(Plan {
-        rank: ranks(&pool),
+        rank: ranks(&pool, outside),
         pool,
         n,
         ramp,
@@ -241,6 +294,7 @@ pub(crate) fn plan<'a>(tracks: &'a [Track], opts: &'a Options) -> Result<Plan<'a
         opts,
         at,
         wish_bpm,
+        line: None,
         wish_energy,
         target,
         by_bpm,
@@ -249,23 +303,46 @@ pub(crate) fn plan<'a>(tracks: &'a [Track], opts: &'a Options) -> Result<Plan<'a
     })
 }
 
-fn ranks(pool: &[&Track]) -> Vec<f64> {
-    let mut order: Vec<usize> = (0..pool.len()).collect();
-    order.sort_by(|&a, &b| pool[a].energy.total_cmp(&pool[b].energy));
-    let mut rank = vec![0.0; pool.len()];
-    let top = pool.len().saturating_sub(1).max(1) as f64;
-    for (r, &i) in order.iter().enumerate() {
-        // Equal energies share a rank.
-        rank[i] = if r > 0 && pool[order[r - 1]].energy == pool[i].energy {
-            rank[order[r - 1]]
-        } else {
-            r as f64 / top
-        };
-    }
-    rank
+fn ranks(pool: &[&Track], outside: &HashSet<i64>) -> Vec<f64> {
+    let mut energies: Vec<f64> = pool
+        .iter()
+        .filter(|t| !outside.contains(&t.id))
+        .map(|t| t.energy)
+        .collect();
+    energies.sort_by(f64::total_cmp);
+    let top = energies.len().saturating_sub(1).max(1) as f64;
+    // Equal energies share a rank.
+    let below = |t: &&Track| energies.partition_point(|&e| e < t.energy) as f64;
+    pool.iter().map(|t| (below(t) / top).min(1.0)).collect()
 }
 
 impl Plan<'_> {
+    /// Aims at an even rise from `a` to `b`, by way of the tracks that have their place.
+    pub fn aim(&mut self, a: f64, b: f64) {
+        let last = self.n - 1;
+        let mut stops: Vec<(usize, f64)> = self
+            .fixed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.map(|t| (i, self.pool[t].bpm)))
+            .collect();
+        if stops.first().is_none_or(|s| s.0 > 0) {
+            stops.insert(0, (0, stops.first().map_or(a, |s| a.min(s.1))));
+        }
+        if let Some(&(at, bpm)) = stops.last()
+            && at < last
+        {
+            stops.push((last, b.max(bpm)));
+        }
+        let mut line = vec![stops[0].1];
+        for s in stops.windows(2) {
+            let ((from, a), (to, b)) = (s[0], s[1]);
+            let part = |i: usize| (i - from) as f64 / (to - from) as f64;
+            line.extend((from + 1..=to).map(|i| a + (b - a) * part(i)));
+        }
+        self.line = Some(line);
+    }
+
     pub fn bpm(&self, position: usize, track: usize) -> f64 {
         self.ramp
             .as_ref()
@@ -335,12 +412,16 @@ impl Plan<'_> {
         if let Some(wish) = &self.wish_bpm {
             cost += 50.0 * (t.bpm / wish[position] - 1.0).abs();
         }
+        if let Some(line) = &self.line {
+            cost += 100.0 * (t.bpm / line[position] - 1.0).abs();
+        }
         cost + self.tired[track]
     }
 
-    /// Spreads a rise without an end over the set instead of using it all at once.
+    /// Keeps a rise without an end small. It costs the same in one jump as in many steps, so it takes
+    /// `line` to make it even.
     pub fn rise_cost(&self, previous: Option<f64>, bpm: f64) -> f64 {
-        if self.ramp.is_some() || self.wish_bpm.is_some() {
+        if self.ramp.is_some() || self.wish_bpm.is_some() || self.line.is_some() {
             return 0.0;
         }
         previous.map_or(bpm / 100.0, |p| 0.15 * (bpm - p) / p * 100.0)

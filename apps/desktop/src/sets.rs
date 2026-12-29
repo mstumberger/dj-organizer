@@ -12,8 +12,8 @@ use dj_organizer_core::{
     rusqlite::{Connection, Transaction, TransactionBehavior, params},
 };
 use dj_organizer_setbuild::{
-    Blocked, BuildError, Fix, Length, Options, Place, Slot, Track as Candidate, Wish, alternatives,
-    build_until, check, played, relax,
+    Blocked, BuildError, Fix, Length, Options, Place, Slot, Track as Candidate, Wish, build_even,
+    check, played, relax, rise,
 };
 use dj_organizer_tags::{self as tags, Out, Part, Sources};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,6 @@ use crate::{
 
 /// Length of a track that has none in its tags.
 const SECONDS: f64 = 300.0;
-const ALTERNATIVES: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Lock {
@@ -39,7 +38,7 @@ pub(crate) struct Lock {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Recipe {
-    sources: Sources,
+    pub(crate) sources: Sources,
     /// Wins over the minutes.
     tracks: Option<usize>,
     minutes: Option<f64>,
@@ -51,15 +50,17 @@ pub(crate) struct Recipe {
     end_bpm: Option<f64>,
     /// In percent.
     max_step: f64,
-    wish: Wish,
+    pub(crate) wish: Wish,
     first: Option<i64>,
     last: Option<i64>,
     /// The tracks the user keeps, with their places.
     locks: Vec<Lock>,
     /// Tracks of the last tries.
     tired: Vec<i64>,
+    /// Tracks taken out of the set by hand: no search brings them back.
+    pub(crate) removed: Vec<i64>,
     /// Leave out tracks whose key the analysis is not sure of.
-    trusted_keys: bool,
+    pub(crate) trusted_keys: bool,
     master_tempo: bool,
     seed: u32,
 }
@@ -80,6 +81,7 @@ impl Default for Recipe {
             last: None,
             locks: Vec::new(),
             tired: Vec::new(),
+            removed: Vec::new(),
             trusted_keys: false,
             master_tempo: true,
             seed: 0,
@@ -88,7 +90,16 @@ impl Default for Recipe {
 }
 
 impl Recipe {
-    fn options(&self) -> anyhow::Result<Options> {
+    /// For a list opened as it is.
+    pub(crate) fn of(tracks: usize, each: Option<f64>) -> Self {
+        Self {
+            tracks: Some(tracks),
+            each,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn options(&self) -> anyhow::Result<Options> {
         let mut locks = BTreeMap::new();
         for lock in &self.locks {
             ensure!(
@@ -134,14 +145,6 @@ pub(crate) struct SetArgs {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct PlaceArgs {
-    #[serde(flatten)]
-    set: SetArgs,
-    /// From 1.
-    position: usize,
-}
-
-#[derive(Deserialize)]
 pub(crate) struct SaveArgs {
     /// Change this saved set instead of making a new one.
     id: Option<i64>,
@@ -149,6 +152,9 @@ pub(crate) struct SaveArgs {
     name: String,
     ids: Vec<i64>,
     recipe: Option<Recipe>,
+    /// The user chose to save over a playlist that is no saved set yet.
+    #[serde(default)]
+    over: bool,
 }
 
 #[derive(Deserialize)]
@@ -157,17 +163,19 @@ pub(crate) struct OpenArgs {
 }
 
 /// The tracks a recipe can use, and why the others fall out.
-struct Pool {
-    tracks: HashMap<i64, Track>,
-    usable: Vec<Candidate>,
+pub(crate) struct Pool {
+    pub(crate) tracks: HashMap<i64, Track>,
+    pub(crate) usable: Vec<Candidate>,
     /// Tracks in the chosen playlists, or in the library.
     total: usize,
     out: HashMap<Out, usize>,
     no_bpm: usize,
     unsure: usize,
+    /// Usable, but removed by hand.
+    removed: usize,
 }
 
-fn candidate(t: &Track) -> Option<Candidate> {
+pub(crate) fn candidate(t: &Track) -> Option<Candidate> {
     Some(Candidate {
         id: t.id,
         artist: t.known_artist(),
@@ -178,7 +186,7 @@ fn candidate(t: &Track) -> Option<Candidate> {
     })
 }
 
-fn pool(
+pub(crate) fn pool(
     conn: &Connection,
     recipe: &Recipe,
     also: impl IntoIterator<Item = i64>,
@@ -192,7 +200,9 @@ fn pool(
         out: HashMap::new(),
         no_bpm: 0,
         unsure: 0,
+        removed: 0,
     };
+    let removed: HashSet<i64> = recipe.removed.iter().copied().collect();
     for t in analysis::load_tracks(conn, None)? {
         let out = filter.out(t.id);
         p.total += usize::from(out != Some(Out::NotListed));
@@ -211,6 +221,10 @@ fn pool(
                 p.unsure += 1;
                 continue;
             }
+            if removed.contains(&t.id) {
+                p.removed += 1;
+                continue;
+            }
         }
         p.usable.extend(ready);
         p.tracks.insert(t.id, t);
@@ -218,7 +232,7 @@ fn pool(
     Ok(p)
 }
 
-fn text(t: &str) -> String {
+pub(crate) fn text(t: &str) -> String {
     lines(t).replace('\n', " ")
 }
 
@@ -229,6 +243,23 @@ pub(crate) fn shown(t: &Track) -> ShownName {
         artist: text(&name.artist),
         title: text(&name.title),
     }
+}
+
+/// What the page shows of a track, whatever its place in a set.
+pub(crate) fn track_row(t: &Track) -> Value {
+    let name = shown(t);
+    json!({
+        "id": t.id,
+        "artist": name.artist,
+        "title": name.title,
+        "file": t.path.file_name().map(|n| show_path(n.as_ref())),
+        "seconds": t.duration_s,
+        "review": t.review_reason.as_deref().map(text),
+        "bpm": t.bpm,
+        "key": t.key.map(|k| k.to_string()),
+        "key_source": t.key_source.map(analysis::KeySource::as_str),
+        "guess": !t.trusted_key(),
+    })
 }
 
 impl Pool {
@@ -242,26 +273,17 @@ impl Pool {
         let Some(t) = self.tracks.get(&slot.id) else {
             return Value::Null;
         };
-        let name = shown(t);
-        json!({
-            "id": slot.id,
-            "artist": name.artist,
-            "title": name.title,
-            "file": t.path.file_name().map(|n| show_path(n.as_ref())),
-            "seconds": t.duration_s,
-            "played": slot.seconds,
-            "review": t.review_reason.as_deref().map(text),
-            "bpm": slot.bpm,
-            "key": slot.key.to_string(),
-            "key_source": t.key_source.map(analysis::KeySource::as_str),
-            "guess": !t.trusted_key(),
-            "energy": slot.energy,
-            "reason": slot.reason,
-            "problem": slot.problem,
-            "at": slot.at,
-            "wish_bpm": slot.wish_bpm,
-            "wish_energy": slot.wish_energy,
-        })
+        let mut row = track_row(t);
+        row["played"] = json!(slot.seconds);
+        row["bpm"] = json!(slot.bpm);
+        row["key"] = json!(slot.key.to_string());
+        row["energy"] = json!(slot.energy);
+        row["reason"] = json!(slot.reason);
+        row["problem"] = json!(slot.problem);
+        row["at"] = json!(slot.at);
+        row["wish_bpm"] = json!(slot.wish_bpm);
+        row["wish_energy"] = json!(slot.wish_energy);
+        row
     }
 
     /// The first or last track the user chose.
@@ -269,7 +291,7 @@ impl Pool {
         id.map_or(Value::Null, |id| json!({"id": id, "title": self.name(id)}))
     }
 
-    fn slots(&self, set: &[Slot]) -> Vec<Value> {
+    pub(crate) fn slots(&self, set: &[Slot]) -> Vec<Value> {
         set.iter().map(|s| self.slot(s)).collect()
     }
 
@@ -304,17 +326,21 @@ impl Pool {
 }
 
 impl App {
-    fn library(&self) -> anyhow::Result<Connection> {
+    pub(crate) fn library(&self) -> anyhow::Result<Connection> {
         self.read()?.context("Scan and analyse your music first.")
     }
 
     /// How many tracks a recipe can use, and why others cannot be used.
     pub(crate) fn set_sources(&self, recipe: Recipe) -> anyhow::Result<Value> {
         let p = pool(&self.library()?, &recipe, [])?;
-        let mut bpm: Vec<f64> = p.usable.iter().map(|t| t.bpm).collect();
-        bpm.sort_by(f64::total_cmp);
-        // The slowest and fastest few are often read at half or double tempo.
-        let part = |f: f64| bpm.get((bpm.len() as f64 * f) as usize);
+        // Also where a curve is drawn or no length is given yet: a new curve starts from here.
+        let plain = Options {
+            length: recipe.options().map_or(Length::Tracks(20), |o| o.length),
+            max_step: recipe.max_step,
+            each: recipe.each,
+            ..Options::default()
+        };
+        let bpm = rise(&p.usable, &plain);
         let seconds: f64 = p.usable.iter().map(|t| t.duration_s).sum();
         let out = |o: Out| p.out.get(&o).copied().unwrap_or(0);
         Ok(json!({
@@ -326,7 +352,8 @@ impl App {
             "played": out(Out::Played),
             "no_bpm": p.no_bpm,
             "unsure": p.unsure,
-            "bpm": [part(0.05), part(0.95)],
+            "removed": p.removed,
+            "bpm": [bpm.map(|b| b.0), bpm.map(|b| b.1)],
             "first": p.pinned(recipe.first),
             "last": p.pinned(recipe.last),
             "mean_seconds": seconds / p.usable.len().max(1) as f64,
@@ -342,7 +369,9 @@ impl App {
         ensure!(
             !p.usable.is_empty(),
             "{}",
-            if recipe.sources != Sources::default() && p.no_bpm + p.unsure == 0 {
+            if p.removed > 0 {
+                "You removed every track that fits. Allow them again, or choose more sources."
+            } else if recipe.sources != Sources::default() && p.no_bpm + p.unsure == 0 {
                 "No track fits these sources. Ask for fewer tags, or accept suggested tags first."
             } else if p.unsure > 0 {
                 "No track here has a BPM and a sure key. Allow unsure keys, or set keys by hand in the Library."
@@ -357,9 +386,10 @@ impl App {
                 p.name(id)
             );
         }
-        match build_until(&p.usable, &options, &stop) {
+        match build_even(&p.usable, &options, &stop) {
             Ok(set) => Ok(json!({
                 "slots": p.slots(&set),
+                "line": rise(&p.usable, &options),
                 "left_out": p.no_bpm,
                 "untrusted": p.unsure,
             })),
@@ -378,27 +408,13 @@ impl App {
     pub(crate) fn check_set(&self, a: SetArgs) -> anyhow::Result<Value> {
         ensure!(!a.ids.is_empty(), "Build a set first.");
         let p = pool(&self.library()?, &a.recipe, a.ids.iter().copied())?;
-        let set = check(&p.usable, &a.recipe.options()?, &a.ids)?;
-        Ok(json!({"slots": p.slots(&set)}))
+        let options = a.recipe.options()?;
+        let set = check(&p.usable, &options, &a.ids)?;
+        Ok(json!({"slots": p.slots(&set), "line": rise(&p.usable, &options)}))
     }
 
-    pub(crate) fn set_alternatives(&self, a: PlaceArgs) -> anyhow::Result<Value> {
-        let (recipe, ids) = (&a.set.recipe, &a.set.ids);
-        let p = pool(&self.library()?, recipe, ids.iter().copied())?;
-        let found = alternatives(&p.usable, &recipe.options()?, ids, a.position, ALTERNATIVES)?;
-        let rows: Vec<Value> = found
-            .iter()
-            .map(|f| {
-                let mut row = p.slot(&f.slot);
-                row["next"] = json!(f.next);
-                row["next_problem"] = json!(f.next_problem);
-                row
-            })
-            .collect();
-        Ok(json!(rows))
-    }
-
-    /// Saves as a playlist. Only a saved set can be overwritten, and only when the page names it.
+    /// Saves as a playlist. A list is overwritten only when the page names it, and one that is no
+    /// saved set only when the user asked for that.
     pub(crate) fn save_set(&self, a: SaveArgs) -> anyhow::Result<Value> {
         ensure!(!a.ids.is_empty(), "Build a set first.");
         let _job = self.edit_job()?;
@@ -425,8 +441,9 @@ impl App {
         }
         let playlist = match a.id {
             Some(id) => {
+                name_of(&tx, id)?;
                 ensure!(
-                    tags::load_recipe(&tx, id)?.is_some(),
+                    a.over || tags::load_recipe(&tx, id)?.is_some(),
                     "This set does not exist any more. Save it under a new name."
                 );
                 id
@@ -509,6 +526,8 @@ impl App {
             !left.is_empty(),
             "No track of this set is left with a BPM and a key."
         );
+        // The playlist may have been given one of them again since.
+        recipe.removed.retain(|id| !left.contains(id));
         let parts = tags::parts(&conn, a.id)?;
         recipe.locks = left
             .iter()
@@ -522,14 +541,17 @@ impl App {
         for end in [&mut recipe.first, &mut recipe.last] {
             *end = end.filter(|id| there.contains(id));
         }
-        let set = check(&p.usable, &recipe.options()?, &left)?;
+        let options = recipe.options()?;
+        let set = check(&p.usable, &options, &left)?;
         Ok(json!({
             "id": a.id,
             "name": name,
             "first": p.pinned(recipe.first),
             "last": p.pinned(recipe.last),
             "slots": p.slots(&set),
+            "line": rise(&p.usable, &options),
             "recipe": recipe,
+            "gone": all.len() - left.len(),
             "notes": notes,
         }))
     }

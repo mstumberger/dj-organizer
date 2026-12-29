@@ -7,8 +7,8 @@ use std::{
 
 use dj_organizer_core::{CamelotKey, Mode};
 use dj_organizer_setbuild::{
-    BuildError, Fix, Length, Options, Point, Slot, Track, Wish, alternatives, build, build_until,
-    check, played, relax,
+    BuildError, Fix, Gap, Length, Options, Point, Slot, Track, Wish, alternatives, build,
+    build_even, build_until, check, fits, follow, played, relax, rise,
 };
 use proptest::prelude::*;
 
@@ -243,6 +243,108 @@ fn alternatives_fit_their_place_best_first() {
     assert!(found[0].slot.problem.contains("out of key"));
 }
 
+#[test]
+fn fits_can_be_asked_for_between_two_tracks_and_at_the_end() {
+    let pool = library(3000);
+    let opts = options(10);
+    let set = ids(&build(&pool, &opts).unwrap());
+    let none = HashSet::new();
+    for place in [1, 4, 11] {
+        let found = fits(&pool, &none, &opts, &set, Gap::Insert(place), 5).unwrap();
+        assert_eq!(found.len(), 5);
+        for a in &found {
+            let mut more = set.clone();
+            more.insert(place - 1, a.slot.id);
+            let seen = check(&pool, &opts, &more).unwrap();
+            assert_eq!(seen[place - 1], a.slot, "place {place}");
+            assert_eq!(a.next.is_empty(), place == 11);
+            if place < 11 {
+                assert_eq!(seen[place].reason, a.next);
+                assert_eq!(seen[place].problem, a.next_problem);
+            }
+        }
+    }
+    for gap in [
+        Gap::Insert(0),
+        Gap::Insert(12),
+        Gap::Replace(0),
+        Gap::Replace(11),
+    ] {
+        assert!(fits(&pool, &none, &opts, &set, gap, 5).is_err());
+    }
+}
+
+#[test]
+fn tracks_beside_the_pool_are_judged_but_change_no_energy() {
+    let pool = library(300);
+    let opts = options(6);
+    let set = ids(&build(&pool, &opts).unwrap());
+    let none = HashSet::new();
+    let alone = fits(&pool, &none, &opts, &set, Gap::Replace(3), usize::MAX).unwrap();
+    assert_eq!(alone.len(), 294);
+    let mut more = pool.clone();
+    // Louder than all others, and quieter.
+    more.extend((301..=400).map(|i| track(i, 150.0, "8A", 1000.0 * (-1f64).powi(i as i32))));
+    let outside: HashSet<i64> = (301..=400).collect();
+    let both = fits(&more, &outside, &opts, &set, Gap::Replace(3), usize::MAX).unwrap();
+    assert_eq!(both.len(), 394);
+    let inside: Vec<_> = both
+        .iter()
+        .filter(|a| !outside.contains(&a.slot.id))
+        .cloned()
+        .collect();
+    assert_eq!(inside, alone);
+    let energy = |id: i64| both.iter().find(|a| a.slot.id == id).unwrap().slot.energy;
+    assert_eq!((energy(301), energy(302)), (1, 10));
+}
+
+#[test]
+fn a_flow_taken_from_tracks_goes_where_they_go() {
+    let pool: Vec<Track> = [140.0, 141.0, 142.0, 150.0, 149.7, 151.0, 144.0]
+        .iter()
+        .enumerate()
+        .map(|(i, &bpm)| track(i as i64 + 1, bpm, "8A", i as f64))
+        .collect();
+    let order = [1, 2, 3, 4, 5, 6, 7];
+    let opts = options(7);
+    let seen = check(&pool, &opts, &order).unwrap();
+    let wish = follow(&seen);
+    for curve in [&wish.bpm, &wish.energy] {
+        assert_eq!((curve[0].at, curve[curve.len() - 1].at), (0.0, 1.0));
+        assert!(curve.windows(2).all(|w| w[0].at < w[1].at));
+    }
+    // 140 to 142 is one straight line, so it needs no point between.
+    assert!(wish.bpm.len() < 9, "{:?}", wish.bpm);
+    let seen = check(&pool, &Options { wish, ..opts }, &order).unwrap();
+    for s in &seen {
+        assert!((s.bpm - s.wish_bpm.unwrap()).abs() <= 1.0, "{s:?}");
+        assert!((f64::from(s.energy) - s.wish_energy.unwrap()).abs() <= 1.0);
+        assert!(!s.problem.contains("falls"), "{s:?}");
+    }
+    // The jump up is still too large.
+    assert!(seen[3].problem.contains("more than 3%"));
+
+    // A long list gets a curve the page can still show, whatever its tracks do.
+    let wild = mixed(400, 60.0, 180.0);
+    let all: Vec<i64> = (1..=400).collect();
+    let wish = follow(&check(&wild, &options(400), &all).unwrap());
+    assert!(wish.bpm.len() <= 20 && wish.energy.len() <= 20);
+    assert!(
+        check(
+            &wild,
+            &Options {
+                wish,
+                ..options(400)
+            },
+            &all
+        )
+        .is_ok()
+    );
+    let one = follow(&check(&wild, &options(1), &[1]).unwrap());
+    assert_eq!(one.bpm.len(), 2);
+    assert_eq!(follow(&[]), Wish::default());
+}
+
 /// The request with a fix applied, as the window does it.
 fn apply(opts: &Options, fix: &Fix) -> Options {
     let mut o = opts.clone();
@@ -378,5 +480,149 @@ proptest! {
             }
             Err(e) => prop_assert!(false, "{e}"),
         }
+    }
+}
+
+/// A library as people have it: tempo, key and energy have nothing to do with each other.
+fn mixed(count: i64, from: f64, to: f64) -> Vec<Track> {
+    let mut random = 11u64;
+    let mut part = || {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (random >> 33) as f64 / (1u64 << 31) as f64
+    };
+    (0..count)
+        .map(|i| {
+            let mode = if part() < 0.75 {
+                Mode::Minor
+            } else {
+                Mode::Major
+            };
+            Track {
+                key: CamelotKey::new((part() * 12.0) as u8 + 1, mode).unwrap(),
+                ..track(i + 1, from + (to - from) * part(), "1A", part())
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_rise_without_ends_is_even() {
+    // Half the library at one tempo, as in many collections. A jump and a level rest used to cost no
+    // more than an even rise.
+    let mut heap = mixed(3000, 140.0, 156.0);
+    for t in &mut heap {
+        t.bpm = if t.id % 2 == 0 { 150.0 } else { t.bpm.round() };
+    }
+    for (name, pool, most) in [
+        ("spread", mixed(3000, 130.0, 160.0), 1.0),
+        ("few", mixed(400, 140.0, 156.0), 1.5),
+        ("heap", heap, 1.1),
+    ] {
+        let (a, b) = rise(&pool, &options(20)).unwrap();
+        assert!(a <= 142.0 && b >= 154.0, "{name}: {a} to {b}");
+        for seed in 0..6 {
+            let opts = Options {
+                seed,
+                each: Some(180.0),
+                ..options(20)
+            };
+            let set = build_even(&pool, &opts, GO_ON).unwrap();
+            let bpm: Vec<f64> = set.iter().map(|s| (s.bpm * 10.0).round() / 10.0).collect();
+            assert!(set.iter().all(|s| s.problem.is_empty()));
+            for (i, s) in set.iter().enumerate() {
+                let line = a + (b - a) * i as f64 / 19.0;
+                assert!(
+                    (s.bpm - line).abs() <= most,
+                    "{name}, seed {seed}, place {i}: {line:.1} in {bpm:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rise_stays_where_steps_can_go() {
+    // Hip hop and techno, nothing between: no step gets from one to the other.
+    let mut pool = mixed(900, 85.0, 110.0);
+    pool.extend(mixed(2100, 145.0, 165.0).into_iter().map(|t| Track {
+        id: t.id + 900,
+        artist: format!("artist {}", t.id + 900),
+        ..t
+    }));
+    let opts = options(20);
+    let line = rise(&pool, &opts).unwrap();
+    assert!(line.0 >= 145.0 && line.1 > 160.0, "{line:?}");
+    let set = build_even(&pool, &opts, GO_ON).unwrap();
+    for (i, s) in set.iter().enumerate() {
+        let wanted = line.0 + (line.1 - line.0) * i as f64 / 19.0;
+        assert!((s.bpm - wanted).abs() < 1.0, "place {i}: {}", s.bpm);
+    }
+    // A start, or a track that has its place, says which of the two is meant.
+    let slow = rise(
+        &pool,
+        &Options {
+            start_bpm: Some(90.0),
+            ..options(20)
+        },
+    )
+    .unwrap();
+    assert!(slow.0 == 90.0 && slow.1 < 110.1, "{slow:?}");
+    let first = pool.iter().find(|t| t.bpm < 95.0).unwrap().id;
+    let from = rise(
+        &pool,
+        &Options {
+            first: Some(first),
+            ..options(20)
+        },
+    )
+    .unwrap();
+    assert!(from.1 < 110.1, "{from:?}");
+    let end = rise(
+        &pool,
+        &Options {
+            end_bpm: Some(100.0),
+            ..options(20)
+        },
+    )
+    .unwrap();
+    assert!(end.0 < 90.0 && end.1 == 100.0, "{end:?}");
+    // Few tracks cannot rise far.
+    let short = rise(&pool, &options(3)).unwrap();
+    assert!(short.1 / short.0 < 1.03f64.powi(2), "{short:?}");
+}
+
+#[test]
+fn an_even_rise_goes_by_way_of_kept_tracks_and_given_ends() {
+    let mut pool = mixed(3000, 130.0, 160.0);
+    pool[7].bpm = 150.0;
+    let mut opts = options(11);
+    opts.locks = BTreeMap::from([(3, 8)]);
+    opts.start_bpm = Some(146.0);
+    assert_eq!(rise(&pool, &opts).unwrap().0, 146.0);
+    let set = build_even(&pool, &opts, GO_ON).unwrap();
+    assert_eq!(set[2].id, 8);
+    assert!((set[1].bpm - 148.0).abs() < 1.0, "{}", set[1].bpm);
+    // Half way from the kept track to the end.
+    let end = rise(&pool, &opts).unwrap().1;
+    let middle = (150.0 + end) / 2.0;
+    assert!((set[6].bpm - middle).abs() < 1.0, "{}", set[6].bpm);
+    // With a drawn curve or both ends there is nothing to add.
+    let drawn = Options {
+        wish: Wish {
+            bpm: curve(&[(0.0, 145.0), (1.0, 150.0)]),
+            ..Wish::default()
+        },
+        ..options(8)
+    };
+    let both = Options {
+        start_bpm: Some(145.0),
+        end_bpm: Some(150.0),
+        ..options(8)
+    };
+    assert_eq!(rise(&pool, &drawn), None);
+    for opts in [drawn, both] {
+        assert_eq!(build_even(&pool, &opts, GO_ON), build(&pool, &opts),);
     }
 }
