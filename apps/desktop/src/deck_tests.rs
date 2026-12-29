@@ -49,7 +49,7 @@ impl Speaker for Mute {
 }
 
 /// Three tracks with a grid; gives their ids in the order of their names.
-fn library(f: &Fixture) -> Vec<i64> {
+pub(crate) fn library(f: &Fixture) -> Vec<i64> {
     for (i, bpm) in [126.0, 128.0, 130.0].into_iter().enumerate() {
         wav(&f.path(&format!("music/{i}.wav")), 61, bpm, i as u32);
     }
@@ -66,7 +66,7 @@ fn library(f: &Fixture) -> Vec<i64> {
 }
 
 #[track_caller]
-fn until(f: &Fixture, what: &str, ready: impl Fn(&Value) -> bool) -> Value {
+pub(crate) fn until(f: &Fixture, what: &str, ready: impl Fn(&Value) -> bool) -> Value {
     let start = Instant::now();
     loop {
         let view = f.ok("player", Value::Null);

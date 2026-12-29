@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use dj_organizer_desktop::{App, Progress, SoundCard, System};
+use dj_organizer_desktop::{App, Progress, SoundCard, System, SystemPorts};
 use serde_json::Value;
 use tauri::{Manager, State, WindowEvent, ipc::Channel};
 
@@ -80,11 +80,10 @@ fn main() {
     draw_without_graphics_card();
     tauri::Builder::default()
         .setup(|app| {
-            app.manage(Arc::new(App::new(
-                App::default_config(),
-                Box::new(System),
-                Box::new(SoundCard),
-            )));
+            let own = App::new(App::default_config(), Box::new(System), Box::new(SoundCard));
+            let own = Arc::new(own.with_midi(Box::new(SystemPorts::default())));
+            own.watch();
+            app.manage(own);
             #[cfg(target_os = "linux")]
             if let Some(window) = app.get_webview_window("main") {
                 revive_page(&window)?;
@@ -94,10 +93,13 @@ fn main() {
         .invoke_handler(tauri::generate_handler![api])
         .on_window_event(|window, event| {
             // Half a format or half an export leaves an unusable stick.
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && window.state::<Arc<App>>().keeps_window_open()
-            {
-                api.prevent_close();
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.state::<Arc<App>>();
+                if app.keeps_window_open() {
+                    api.prevent_close();
+                } else {
+                    app.finish();
+                }
             }
         })
         .run(tauri::generate_context!())

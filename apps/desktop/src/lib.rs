@@ -1,7 +1,10 @@
 //! dj-organizer window: every decision is made here or in the crates, the page only asks.
 
 mod decks;
+mod desk;
 mod dups;
+mod grids;
+mod hands;
 mod jobs;
 mod library;
 mod playlists;
@@ -10,6 +13,8 @@ mod usb;
 
 #[cfg(test)]
 mod deck_tests;
+#[cfg(test)]
+mod hand_tests;
 #[cfg(test)]
 mod tests;
 
@@ -32,11 +37,13 @@ use dj_organizer_core::{
 };
 use dj_organizer_dedupe::{Session, plan::Plan};
 use dj_organizer_export::names::{printable, printable_path};
+use dj_organizer_midi::{Hub, NoPorts};
 use dj_organizer_player::Player;
 use dj_organizer_usb::drive::Drive;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+pub use dj_organizer_midi::SystemPorts;
 pub use dj_organizer_player::{SoundCard, Speaker};
 pub(crate) use jobs::Stop;
 pub use usb::{Disks, System};
@@ -99,6 +106,8 @@ pub struct App {
     pub(crate) disks: Box<dyn Disks>,
     pub(crate) player: Arc<Player>,
     pub(crate) files: Arc<decks::Files>,
+    pub(crate) desk: Arc<desk::Desk>,
+    pub(crate) hub: Hub,
     memory: Mutex<Memory>,
     jobs: Mutex<jobs::Jobs>,
     /// Stops the scan or the job that runs alone.
@@ -153,10 +162,14 @@ impl App {
             .map(PathBuf::from)
             .or(saved)
             .unwrap_or_else(|| DEFAULT_HOME.into());
+        let player = Arc::new(Player::new(speaker));
+        let dir = config.parent().unwrap_or(Path::new("")).to_owned();
         Self {
             config,
             disks,
-            player: Arc::new(Player::new(speaker)),
+            desk: Arc::new(desk::Desk::new(player.clone(), dir)),
+            hub: Hub::new(Box::new(NoPorts), |_, _| {}),
+            player,
             files: Arc::default(),
             memory: Mutex::new(Memory {
                 home,
@@ -212,6 +225,13 @@ impl App {
             "deck_info" => args(a).and_then(|a| self.deck_info(a)),
             "deck" => args(a).and_then(|a| self.deck(a)),
             "mixer" => args(a).and_then(|a| self.mixer(a)),
+            "deck_wave" => args(a).and_then(|a| self.deck_wave(a)),
+            "mixer_choices" => args(a).and_then(|a| self.mixer_choices(a)),
+            "midi" => Ok(self.midi_view()),
+            "midi_learn" => args(a).and_then(|a| self.midi_learn(a)),
+            "midi_answer" => args(a).and_then(|a| self.midi_answer(a)),
+            "midi_forget" => args(a).and_then(|a| self.midi_forget(a)),
+            "midi_change" => args(a).and_then(|a| self.midi_change(a)),
             "player" => Ok(self.player_view()),
             "player_stop" => Ok(self.player_stop()),
             "mix_start" => args(a).and_then(|a| self.mix_start(a)),
@@ -361,6 +381,7 @@ impl App {
     }
 
     fn set_home(&self, a: HomeArgs) -> anyhow::Result<Value> {
+        self.save_grids(true);
         let _job = self.job("Changing the master folder", Stop::No)?;
         let home = PathBuf::from(&a.path);
         ensure!(home.is_absolute(), "a folder starts with /");
