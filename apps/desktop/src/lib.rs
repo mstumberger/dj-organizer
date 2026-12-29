@@ -14,6 +14,7 @@ mod sets;
 mod setsearch;
 mod settings;
 mod tags;
+mod updates;
 mod usb;
 
 #[cfg(test)]
@@ -26,6 +27,8 @@ mod hand_tests;
 mod set_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod update_tests;
 
 use std::{
     any::Any,
@@ -55,6 +58,7 @@ use serde_json::{Value, json};
 pub use dj_organizer_midi::SystemPorts;
 pub use dj_organizer_player::{SoundCard, Speaker};
 pub(crate) use jobs::Stop;
+pub use updates::DRAWING;
 pub use usb::{Disks, System};
 
 const DEFAULT_HOME: &str = "/mnt/wd2tb/DJ";
@@ -126,6 +130,7 @@ pub struct App {
     /// The tracks of the open search box of the set builder.
     finder: Mutex<Option<setsearch::Finder>>,
     stop_analysis: AtomicBool,
+    updates: updates::Updates,
     /// Tracks analysed at once, from the cores and the memory free at the start.
     workers: usize,
 }
@@ -193,6 +198,7 @@ impl App {
             searches: AtomicU64::new(0),
             finder: Mutex::default(),
             stop_analysis: AtomicBool::new(false),
+            updates: updates::Updates::default(),
             workers: dj_organizer_analysis::default_workers(),
         }
     }
@@ -274,6 +280,15 @@ impl App {
             "format" => args(a).and_then(|a| self.format(a, report)),
             "eject" => args(a).and_then(|a| self.eject(a, report)),
             "export" => args(a).and_then(|a| self.export(a, report)),
+            "update" => Ok(self.update_view()),
+            "update_seen" => Ok(self.update_seen()),
+            "update_auto" => args(a).and_then(|a| self.update_auto(a)),
+            "update_check" => args(a).and_then(|a| self.update_check(a)),
+            "update_cancel" => Ok(self.update_cancel()),
+            "update_install" => args(a).and_then(|a| self.update_install(a, report)),
+            "update_restart" => args(a).and_then(|a| self.update_restart(a)),
+            "update_page" => self.update_page(),
+            "kept_set" => Ok(self.kept_set()),
             _ => Err(anyhow::anyhow!("unknown request")),
         };
         result.map_err(|e| lines(&format!("{e:#}")))

@@ -68,6 +68,15 @@ export function openInSets(id) {
   view.wanted = id;
   app.go('sets');
 }
+/** What is open here, to come back after a restart of the program. */
+export const keepSet = () => (view.home ? { home: view.home, now: view.now, name: view.name } : null);
+/** Puts it back when it belongs to this master folder. False when there was no set. */
+export function bringSet(kept) {
+  if (!kept?.now || kept.home !== app.state?.home) return false;
+  const now = { ...fresh(), ...kept.now };
+  Object.assign(view, { home: kept.home, now, name: String(kept.name ?? ''), versions: now.slots ? [structuredClone(now)] : [], at: now.slots ? 0 : -1 });
+  return Boolean(now.slots);
+}
 const number = (v) => (v === '' || v === null ? null : Number(v));
 
 export async function sets(box) {
