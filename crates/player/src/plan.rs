@@ -1,5 +1,7 @@
 //! Where one track goes over into the next. Only arithmetic: no sound, no files.
 
+use dj_organizer_core::structure::{Part, Structure};
+
 use crate::{
     engine::fold,
     track::{Grid, Track},
@@ -93,21 +95,104 @@ impl Transition {
     }
 }
 
+/// A place for a mix, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spot {
+    pub at: f64,
+    /// Set by the user: used exactly.
+    pub own: bool,
+}
+
+/// What a mix goes by, besides the beats. Times are on the time line of the decoded sound.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Marks {
+    pub parts: Structure,
+    pub mix_in: Option<Spot>,
+    /// Where a mix out of the track is over.
+    pub mix_out: Option<Spot>,
+    /// How long the set plays the track, until the next one comes in.
+    pub wish: Option<f64>,
+}
+
 /// What the planner needs to know of a track.
 #[derive(Debug, Clone, Copy)]
-pub struct Item {
+pub struct Item<'a> {
     /// Where the sound starts and ends, in seconds.
     pub sound: (f64, f64),
     pub grid: Option<Grid>,
+    pub marks: &'a Marks,
 }
 
-impl From<&Track> for Item {
-    fn from(t: &Track) -> Self {
+impl<'a> From<&'a Track> for Item<'a> {
+    fn from(t: &'a Track) -> Self {
         Self {
             sound: t.sound,
             grid: t.grid,
+            marks: &t.marks,
         }
     }
+}
+
+impl Item<'_> {
+    /// Where the track comes in, and why there.
+    fn way_in(&self) -> (f64, &'static str) {
+        match (self.marks.mix_in, self.grid) {
+            (Some(s), _) if s.at < self.sound.1 && s.own => (s.at, "your Mix in"),
+            (Some(s), _) if s.at < self.sound.1 => (s.at, "beat starts"),
+            (_, Some(g)) => (g.first(), "Mix in not found, starts at the first beat"),
+            _ => (self.sound.0, "Mix in not found, starts with the sound"),
+        }
+    }
+
+    /// Where an overlap of `length` seconds starts that ends at the user's Mix out, and why there.
+    fn own_way_out(&self, length: f64, from: f64) -> Option<(f64, String)> {
+        let own = self.marks.mix_out.filter(|s| s.own)?;
+        let at = own.at - length;
+        let fits = at >= from.max(0.0) && own.at <= self.sound.1 + 0.01;
+        fits.then(|| (at, format!("your Mix out {}", clock(own.at))))
+    }
+
+    /// Where an overlap of `length` seconds starts that is all in a main part, on a phrase, not before `from`:
+    /// as near as it goes to the time the set gives, else as late as it goes.
+    fn main_way_out(&self, length: f64, from: f64, whole: bool) -> Option<(f64, String)> {
+        let (parts, grid) = (&self.marks.parts, self.grid?);
+        if parts.points.is_empty() {
+            return None;
+        }
+        let wish = self.marks.wish.filter(|_| !whole);
+        let target = wish.map(|w| self.way_in().0 + w);
+        let far = |at: f64| target.map_or(0.0, |t| (at - t).abs());
+        let (base, near) = (parts.phrase.unwrap_or(grid.first()), 64.0 * grid.beat());
+        let best = |phrase: f64| {
+            let (step, slack) = (phrase * grid.beat(), 0.01 * grid.beat());
+            let mains = parts.sections.iter().filter(|s| s.part == Part::Main);
+            let all = mains.flat_map(|s| {
+                let start = s.start.max(from).max(0.0);
+                let first = ((start - slack - base) / step).ceil() as i64;
+                let last =
+                    ((s.end.min(self.sound.1) + slack - length - base) / step).floor() as i64;
+                (first..=last).map(move |k| (base + k as f64 * step, s.end))
+            });
+            all.filter(|(at, _)| *at >= from)
+                .min_by(|a, b| far(a.0).total_cmp(&far(b.0)).then(b.0.total_cmp(&a.0)))
+        };
+        let on_phrase = best(32.0);
+        let (at, end) = on_phrase
+            .filter(|(at, _)| far(*at) <= near)
+            .or_else(|| best(16.0).filter(|(at, _)| on_phrase.is_none() || far(*at) <= near))
+            .or(on_phrase)?;
+        let mut why = format!("main part ends {}", clock(end));
+        if let Some(wish) = wish.filter(|_| far(at) > near) {
+            why += &format!(", the nearest to the {} of the set", clock(wish));
+        }
+        Some((at, why))
+    }
+}
+
+/// "4:05"
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +200,10 @@ pub struct Planned {
     pub transition: Transition,
     /// Why it is not a beat-matched mix, or a shorter one than was asked for.
     pub note: Option<String>,
+    /// The points it goes by, like "out at 4:12 (main part ends 4:25), in at 0:31 (beat starts)".
+    pub used: String,
+    /// A little before the transition, in the outgoing track.
+    pub lead: f64,
     /// From here on the incoming track is free for its own transition.
     pub free_from: f64,
 }
@@ -122,44 +211,61 @@ pub struct Planned {
 /// `not_before`: the outgoing track is still busy with the transition before until there.
 /// `whole`: the tracks are played in full, not only around the transitions.
 pub fn pair(out: &Item, into: &Item, not_before: f64, whole: bool, style: &Style) -> Planned {
-    let (mut t, note) = match matched(out, into, not_before, style) {
+    // Rather a shorter mix in a main part than a long one that leaves it.
+    let on_the_beat = matched(out, into, not_before, whole, true, style)
+        .or_else(|_| matched(out, into, not_before, whole, false, style));
+    let ((mut t, why_out), note) = match on_the_beat {
         Ok((t, short)) => (
             t,
-            short.map(|which| format!("{which} track is too short for {} beats", style.beats)),
+            short.map(|which| format!("{which} for {} beats", style.beats)),
         ),
         Err(mut why) => {
-            let t = plain(out, into, not_before, style);
-            if t.length < style.seconds - 0.01 {
+            let found = plain(out, into, not_before, whole, style);
+            if found.0.length < style.seconds - 0.01 {
                 why += &format!(", and too short for {} s", style.seconds);
             }
-            (t, Some(why))
+            (found, Some(why))
         }
     };
     let around = |g: Option<Grid>| match g {
         Some(g) if t.beats > 0 => AROUND_BEATS * g.beat(),
         _ => AROUND_PLAIN,
     };
-    let (lead, tail) = (around(out.grid), around(into.grid));
+    let (lead, tail) = ((t.out_at - around(out.grid)).max(0.0), around(into.grid));
     if !whole {
-        t.start = Some((t.out_at - lead).max(0.0));
+        t.start = Some(lead);
         t.tail = tail;
     }
+    let used = format!(
+        "out at {} ({why_out}), in at {} ({})",
+        clock(t.out_at),
+        clock(t.in_at),
+        into.way_in().1
+    );
     let mixed = t.in_at + t.length * t.in_tempo;
     let free_from = mixed + t.glide * (t.in_tempo + 1.0) / 2.0;
     Planned {
         transition: t,
         note,
+        used,
+        lead,
         free_from,
     }
 }
 
-/// Also says which track made it shorter than wanted.
+/// A transition, and why it is there in the outgoing track.
+type Found = (Transition, String);
+
+/// `strict`: tracks whose main parts are known are only left in one. Also says which track made it shorter
+/// than wanted.
 fn matched(
     out: &Item,
     into: &Item,
     not_before: f64,
+    whole: bool,
+    strict: bool,
     style: &Style,
-) -> Result<(Transition, Option<&'static str>), String> {
+) -> Result<(Found, Option<&'static str>), String> {
     let (go, gi) = match (out.grid, into.grid) {
         (Some(a), Some(b)) => (a, b),
         (None, None) => return Err("both tracks have no beat grid".into()),
@@ -173,10 +279,37 @@ fn matched(
             go.bpm, gi.bpm
         ));
     }
-    let in_at = gi.first();
+    let way_out = |item: &Item, grid: Grid, beats: u32, from: f64| {
+        let length = f64::from(beats) * grid.beat();
+        let known = item
+            .own_way_out(length, from)
+            .or_else(|| item.main_way_out(length, from, whole));
+        if known.is_some() || strict && !item.marks.parts.points.is_empty() {
+            return known;
+        }
+        let at = last_phrase(grid, item.sound.1, beats, from)?;
+        Some((at, "Mix out not found, near the end".to_owned()))
+    };
     let mut short = None;
     for beats in LENGTHS.into_iter().filter(|b| *b <= style.beats) {
         let length = f64::from(beats) * go.beat();
+        let Some((mut out_at, why)) = way_out(out, go, beats, not_before) else {
+            short.get_or_insert("the first track is too short");
+            continue;
+        };
+        // The user's points may lie between two beats: the other track gives way, by half a beat at most.
+        let mut in_at = into.way_in().0;
+        // One track may have half the tempo of the other.
+        let scale = go.bpm / (gi.bpm * in_tempo);
+        let apart = go.beats_at(out_at) - gi.beats_at(in_at) * scale;
+        let apart = apart - apart.round();
+        let own = |s: Option<Spot>| s.is_some_and(|s| s.own);
+        let moved = in_at + apart / scale * gi.beat();
+        if own(out.marks.mix_out) && !own(into.marks.mix_in) && moved >= 0.0 {
+            in_at = moved;
+        } else {
+            out_at = (out_at - apart * go.beat()).max(0.0);
+        }
         let mixed = in_at + length * in_tempo;
         let glide = if (in_tempo - 1.0).abs() < 1e-6 {
             0.0
@@ -185,14 +318,10 @@ fn matched(
         };
         // The incoming track needs a place for a way out as long as this one.
         let free = mixed + glide * (in_tempo + 1.0) / 2.0;
-        if way_out(gi, into.sound.1, beats, free).is_none() {
-            short.get_or_insert("the second");
+        if way_out(into, gi, beats, free).is_none() {
+            short.get_or_insert("the second track is too short");
             continue;
         }
-        let Some(out_at) = way_out(go, out.sound.1, beats, not_before) else {
-            short.get_or_insert("the first");
-            continue;
-        };
         let transition = Transition {
             out_at,
             in_at,
@@ -205,13 +334,13 @@ fn matched(
             start: None,
             tail: 0.0,
         };
-        return Ok((transition, short));
+        return Ok(((transition, why), short));
     }
     Err("a track is too short for a mix on the beat".into())
 }
 
 /// The last start of a phrase with `beats` left after it, not before `from`.
-fn way_out(grid: Grid, end: f64, beats: u32, from: f64) -> Option<f64> {
+fn last_phrase(grid: Grid, end: f64, beats: u32, from: f64) -> Option<f64> {
     let last = grid.beats_at(end) - f64::from(beats);
     [32.0, 16.0].into_iter().find_map(|phrase| {
         let beat = ((last + 0.01) / phrase).floor() * phrase;
@@ -220,16 +349,26 @@ fn way_out(grid: Grid, end: f64, beats: u32, from: f64) -> Option<f64> {
     })
 }
 
-fn plain(out: &Item, into: &Item, not_before: f64, style: &Style) -> Transition {
+fn plain(out: &Item, into: &Item, not_before: f64, whole: bool, style: &Style) -> Found {
     let end = out.sound.1;
+    let in_at = into.way_in().0;
     let length = style
         .seconds
         .min((end - not_before) / 2.0)
-        .min((into.sound.1 - into.sound.0) / 3.0)
+        .min((into.sound.1 - in_at) / 3.0)
         .max(0.5);
-    Transition {
-        out_at: (end - length).max(0.0),
-        in_at: into.sound.0,
+    let (out_at, why) = out
+        .own_way_out(length, not_before)
+        .or_else(|| out.main_way_out(length, not_before, whole))
+        .unwrap_or_else(|| {
+            (
+                (end - length).max(0.0),
+                "Mix out not found, at the end".into(),
+            )
+        });
+    let transition = Transition {
+        out_at,
+        in_at,
         length,
         in_tempo: 1.0,
         glide: 0.0,
@@ -238,7 +377,8 @@ fn plain(out: &Item, into: &Item, not_before: f64, style: &Style) -> Transition 
         beats: 0,
         start: None,
         tail: 0.0,
-    }
+    };
+    (transition, why)
 }
 
 /// The whole set, in its order.
@@ -258,8 +398,11 @@ pub fn plan(tracks: &[Item], whole: bool, style: &Style) -> Vec<Planned> {
 mod tests {
     use super::*;
 
-    fn item(bpm: f64, first: f64, end: f64) -> Item {
+    static NONE: std::sync::LazyLock<Marks> = std::sync::LazyLock::new(Marks::default);
+
+    fn item(bpm: f64, first: f64, end: f64) -> Item<'static> {
         Item {
+            marks: &NONE,
             sound: (0.0, end),
             grid: Grid::new(bpm, first),
         }
@@ -332,6 +475,7 @@ mod tests {
         let none = Item {
             sound: (0.5, 200.0),
             grid: None,
+            marks: &NONE,
         };
         let a = item(128.0, 0.0, 200.0);
         for (x, y, why) in [
@@ -344,6 +488,7 @@ mod tests {
             let t = p.transition;
             assert_eq!((t.length, t.beats, t.bass_swap), (8.0, 0, false));
             assert_eq!((t.out_at, t.in_tempo), (192.0, 1.0));
+            assert!(p.used.contains("not found"));
             assert!(p.note.unwrap().contains(why));
         }
     }
@@ -388,6 +533,7 @@ mod tests {
         let none = Item {
             sound: (0.0, 40.0),
             grid: None,
+            marks: &NONE,
         };
         let p = pair(&none, &none, 0.0, true, &plain);
         assert!(p.transition.length < 20.0);
