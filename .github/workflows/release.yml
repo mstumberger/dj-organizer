@@ -1,0 +1,216 @@
+name: Release
+
+# Runs only by hand: Actions - Release - Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag, for example v1.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      # the program offers only plain versions as updates
+      - name: Check the version input
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "$VERSION" =~ ^v(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}$ ]]; then
+            echo "::error::The version must look like v1.0.0"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      # the program compares its own version with the release, so they must be the same
+      - name: Compare the version with both Cargo.toml
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          app=$(sed -n '/^\[workspace\.package\]/,/^$/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          bridge=$(sed -n '/^\[package\]/,/^$/s/^version = "\(.*\)"$/\1/p' bridge/Cargo.toml)
+          if [ "$VERSION" != "v$app" ] || [ "$VERSION" != "v$bridge" ]; then
+            echo "::error::The version input is $VERSION, Cargo.toml says $app, bridge/Cargo.toml says $bridge. Change them first."
+            exit 1
+          fi
+      # found out before the long builds; the key itself is used only in the release job
+      - name: Check that the release can be signed
+        env:
+          HAS_KEY: ${{ secrets.RELEASE_SIGNING_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::error::The secret RELEASE_SIGNING_KEY is missing. See README.md, Publishing."
+            exit 1
+          fi
+          if ! openssl pkey -pubin -in crates/update/public-key.txt -noout; then
+            echo "::error::crates/update/public-key.txt holds no public key. See README.md, Publishing."
+            exit 1
+          fi
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bridge
+      - run: cargo test --release --locked --workspace
+      - run: cargo test --release --locked
+        working-directory: bridge
+      - run: node --test apps/desktop/ui-tests/*.test.mjs
+      - run: packaging/deb/test-scripts.sh
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    env:
+      # the C runtime is linked in, so the programs need no redistributable package
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bridge
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc -p dj-organizer -p dj-organizer-desktop
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        working-directory: bridge
+      - name: Put the programs into one folder
+        run: |
+          mkdir programs
+          cp target/x86_64-pc-windows-msvc/release/dj-organizer.exe programs/
+          cp target/x86_64-pc-windows-msvc/release/dj-organizer-desktop.exe programs/
+          cp bridge/target/x86_64-pc-windows-msvc/release/dj-organizer-cdj.exe programs/
+      - name: Build the installer
+        shell: pwsh
+        run: packaging/windows/build-installer.ps1 programs out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/dj-organizer_*_x64-setup.exe
+          if-no-files-found: error
+
+  linux:
+    needs: test
+    # an older image, so the programs also run on older distributions
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libdbus-1-dev dpkg-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bridge
+      - run: cargo build --release --locked -p dj-organizer -p dj-organizer-desktop
+      - run: cargo build --release --locked
+        working-directory: bridge
+      - name: Build the Debian package
+        run: |
+          mkdir programs
+          cp target/release/dj-organizer target/release/dj-organizer-desktop bridge/target/release/dj-organizer-cdj programs/
+          packaging/deb/build-deb.sh programs out
+          dpkg-deb -I out/dj-organizer_*_amd64.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/dj-organizer_*_amd64.deb
+          if-no-files-found: error
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: out
+      - name: Write the checksums
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          deb="dj-organizer_${VERSION#v}_amd64.deb"
+          setup="dj-organizer_${VERSION#v}_x64-setup.exe"
+          cd out
+          # exactly these two files, both of the version being released
+          if [ "$(ls -A | sort)" != "$(printf '%s\n' "$deb" "$setup" | sort)" ]; then
+            echo "::error::Expected only $deb and $setup, found: $(ls -A | tr '\n' ' ')"
+            exit 1
+          fi
+          for file in "$deb" "$setup"; do
+            # the program refuses a larger one, see MAX_FILE in crates/update/src/check.rs
+            size=$(stat -c %s "$file")
+            if [ "$size" -eq 0 ] || [ "$size" -gt 157286400 ]; then
+              echo "::error::$file has $size bytes"
+              exit 1
+            fi
+          done
+          # the first line binds the signature to this version, so an old release cannot be offered as a new one
+          echo "# dj-organizer $VERSION" > SHA256SUMS.txt
+          sha256sum "$deb" "$setup" >> SHA256SUMS.txt
+      - name: Sign the checksums
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::The secret RELEASE_SIGNING_KEY is missing. Without a signature the program refuses the update."
+            exit 1
+          fi
+          # mktemp makes a file that only this user can read
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -rawin -inkey "$key" -in out/SHA256SUMS.txt -out out/SHA256SUMS.txt.sig
+      # with the public key that is compiled into the program: a wrong pair of keys must not be published
+      - name: Verify the signature
+        run: |
+          openssl pkeyutl -verify -rawin -pubin -inkey crates/update/public-key.txt -sigfile out/SHA256SUMS.txt.sig -in out/SHA256SUMS.txt
+          [ "$(stat -c %s out/SHA256SUMS.txt.sig)" = 64 ]
+          cd out
+          sha256sum --strict -c <(tail -n +2 SHA256SUMS.txt)
+      - name: Create the tag and the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "$VERSION" \
+            --target "$GITHUB_SHA" \
+            --title "dj-organizer $VERSION" \
+            --generate-notes \
+            "out/dj-organizer_${VERSION#v}_amd64.deb" \
+            "out/dj-organizer_${VERSION#v}_x64-setup.exe" \
+            out/SHA256SUMS.txt \
+            out/SHA256SUMS.txt.sig

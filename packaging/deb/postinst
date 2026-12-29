@@ -1,0 +1,167 @@
+#!/bin/bash
+# Create or remove the menu item and the desktop shortcut according to the debconf answers.
+#
+# For testing without root, source this file and call djo_apply with DJO_TEST_ROOT set to a
+# temporary folder. The variable is ignored when running as root.
+set -e
+
+DJO_ROOT=""
+if [ "$(id -u)" -ne 0 ]; then
+    DJO_ROOT=${DJO_TEST_ROOT:-}
+fi
+DJO_SOURCE="$DJO_ROOT/usr/share/dj-organizer/dj-organizer.desktop"
+DJO_MENU="$DJO_ROOT/usr/share/applications/dj-organizer.desktop"
+DJO_STATE_DIR="$DJO_ROOT/var/lib/dj-organizer"
+DJO_RECORD="$DJO_STATE_DIR/shortcut"   # line 1: shortcut path, line 2: its owner
+
+djo_valid_user() {
+    local LC_ALL=C
+    [[ $1 =~ ^[a-z_][a-z0-9_-]*$ ]]
+}
+
+djo_home_of() {
+    if [ -n "$DJO_ROOT" ]; then
+        printf '%s\n' "$DJO_ROOT/home/$1"
+    else
+        getent passwd "$1" | cut -d: -f6
+    fi
+}
+
+djo_graphical_user() {
+    command -v loginctl >/dev/null 2>&1 || return 1
+    local id rest props
+    while read -r id rest; do
+        props=$(loginctl show-session "$id" -p Active -p Class -p Type -p Name 2>/dev/null) || continue
+        grep -qx 'Active=yes' <<<"$props" || continue
+        grep -qx 'Class=user' <<<"$props" || continue
+        grep -qxE 'Type=(x11|wayland|mir)' <<<"$props" || continue
+        sed -n 's/^Name=//p' <<<"$props"
+        return 0
+    done < <(loginctl list-sessions --no-legend 2>/dev/null)
+    return 1
+}
+
+# Print the installing user, or fail. The first candidate found is the only one considered.
+djo_installing_user() {
+    local user=""
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        user=$SUDO_USER
+    elif [[ ${PKEXEC_UID:-} =~ ^[1-9][0-9]*$ ]]; then
+        user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+    else
+        user=$(djo_graphical_user) || return 1
+    fi
+    djo_valid_user "$user" && [ "$user" != root ] || return 1
+    printf '%s\n' "$user"
+}
+
+# Run a command with the rights of the user and a clean environment. Everything that reads
+# or writes inside a home folder goes through here, so root never follows a link there.
+djo_as_user() {
+    local user=$1 home uid
+    shift
+    home=$(djo_home_of "$user")
+    [ -n "$home" ] || return 1
+    local -a vars=("HOME=$home" "PATH=/usr/sbin:/usr/bin:/sbin:/bin")
+    if [ -n "$DJO_ROOT" ]; then
+        env -i "${vars[@]}" "$@"
+        return
+    fi
+    uid=$(id -u "$user") || return 1
+    if [ -S "/run/user/$uid/bus" ]; then
+        vars+=("XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus")
+    fi
+    runuser -u "$user" -- env -i "${vars[@]}" "$@"
+}
+
+# Accept only an existing directory strictly inside the home folder; print its real path.
+djo_checked_dir() {
+    local user=$1 home=$2 dir=$3 real_home real_dir
+    [[ $dir == /* && $dir != *$'\n'* ]] || return 1
+    real_home=$(djo_as_user "$user" realpath -e -- "$home" 2>/dev/null) || return 1
+    real_dir=$(djo_as_user "$user" realpath -e -- "$dir" 2>/dev/null) || return 1
+    [ "$real_home" != / ] || return 1
+    [[ $real_dir == "$real_home"/* && $real_dir != *$'\n'* ]] || return 1
+    djo_as_user "$user" test -d "$real_dir" || return 1
+    printf '%s\n' "$real_dir"
+}
+
+djo_desktop_dir() {
+    local user=$1 home dir
+    home=$(djo_home_of "$user")
+    [ -n "$home" ] || return 1
+    dir=$(djo_as_user "$user" xdg-user-dir DESKTOP 2>/dev/null) || dir=""
+    djo_checked_dir "$user" "$home" "$dir" || djo_checked_dir "$user" "$home" "$home/Desktop"
+}
+
+# Delete the shortcut this package created, as its owner. Only that one file.
+djo_remove_shortcut() {
+    [ -f "$DJO_RECORD" ] && [ ! -L "$DJO_RECORD" ] || return 0
+    local path="" user=""
+    { IFS= read -r path; IFS= read -r user; } < "$DJO_RECORD" || true
+    if [[ $path == /*/dj-organizer.desktop ]] && djo_valid_user "$user"; then
+        djo_as_user "$user" rm -f -- "$path" >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$DJO_RECORD"
+}
+
+djo_create_shortcut() {
+    local user dir dest old=""
+    user=$(djo_installing_user) || return 0
+    dir=$(djo_desktop_dir "$user") || return 0
+    dest="$dir/dj-organizer.desktop"
+    if [ -f "$DJO_RECORD" ]; then
+        IFS= read -r old < "$DJO_RECORD" || true
+        [ "$old" = "$dest" ] || djo_remove_shortcut
+    fi
+    # Never write through a link or into something that is not a plain file.
+    if djo_as_user "$user" test -L "$dest"; then return 0; fi
+    if djo_as_user "$user" test -e "$dest" && ! djo_as_user "$user" test -f "$dest"; then return 0; fi
+    djo_as_user "$user" install -m 0755 -T -- "$DJO_SOURCE" "$dest" || return 0
+    mkdir -p -- "$DJO_STATE_DIR" || return 0
+    printf '%s\n%s\n' "$dest" "$user" > "$DJO_RECORD" || return 0
+    if [ -z "$DJO_ROOT" ]; then
+        djo_as_user "$user" gio set "$dest" metadata::trusted true >/dev/null 2>&1 || true
+    fi
+}
+
+djo_refresh_caches() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q "$DJO_ROOT/usr/share/applications" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f "$DJO_ROOT/usr/share/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+}
+
+# djo_apply <menu: true|false> <shortcut: true|false>
+djo_apply() {
+    if [ "$1" = true ]; then
+        install -D -m 0644 -- "$DJO_SOURCE" "$DJO_MENU"
+    else
+        rm -f -- "$DJO_MENU"
+    fi
+    # The shortcut is a convenience: nothing about it may fail the installation.
+    if [ "$2" = true ]; then
+        djo_create_shortcut || true
+    else
+        djo_remove_shortcut || true
+    fi
+    djo_refresh_caches
+}
+
+djo_main() {
+    [ "${1:-}" = configure ] || return 0
+    . /usr/share/debconf/confmodule
+    local menu shortcut
+    db_get dj-organizer/menu
+    menu=$RET
+    db_get dj-organizer/desktop-shortcut
+    shortcut=$RET
+    db_stop
+    djo_apply "$menu" "$shortcut"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    djo_main "$@"
+fi

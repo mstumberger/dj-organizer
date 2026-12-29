@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=dj-organizer
+GenericName=DJ library
+Comment=Organize music, build sets and write USB sticks for CDJs
+Exec=/usr/bin/dj-organizer-desktop
+Icon=dj-organizer
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=DJ;music;playlist;USB;CDJ;
+StartupWMClass=dj-organizer-desktop
