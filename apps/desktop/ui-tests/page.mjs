@@ -80,6 +80,10 @@ globalThis.Node = class extends EventTarget {
     return false;
   }
   focus() {}
+  showModal() {}
+  close() {
+    this.dispatchEvent(new Event('close'));
+  }
   getContext() {
     return context;
   }

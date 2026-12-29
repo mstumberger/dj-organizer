@@ -23,14 +23,15 @@ The master folder is `--home`, or `DJ_ORGANIZER_HOME`, or `/mnt/wd2tb/DJ`. It mu
 | Show the plan | `dj-organizer organize` | no |
 | Tidy up | `dj-organizer organize --apply` | moves, with `dj-organizer undo <run>` |
 | BPM, key, grid, waveform | `dj-organizer analyze [--bpm 145-165]`, then `dj-organizer review` | no |
+| Tag the music | `dj-organizer tags suggest`, then `dj-organizer tags accept <tag>` | no |
 | Build a set | `dj-organizer build-set --minutes 60 --name Friday` | no |
 | Copy to a stick | `dj-organizer export Friday --to <mount>` | writes to the stick |
 | Unplug a stick safely | `dj-organizer eject /dev/sdx` | no |
 
 In the window the order is: Add folder, which scans it at once (Scan again repeats it); tracks appear while it runs; then the analysis dialog opens,
 where you choose the tracks and the expected BPM. Every track shows its results as soon as it is done. A right click on a track, the menu key,
-Shift+F10 or its `...` button analyses it (or all selected tracks) again. An analysis asked for while one runs waits for it, and a scan can run beside it.
-Moving files, playlists and sticks wait until both have ended.
+Shift+F10 or its `...` button analyses it (or all selected tracks) again, or gives them tags. An analysis asked for while one runs waits for it, and a scan can run beside it.
+Tags and sets are saved beside both. Moving files, playlists and sticks wait until both have ended.
 
 The expected BPM decides where half and double readings go. A range narrower than an octave is searched as the octave around its middle, and a tempo
 outside it is kept and marked to check.
@@ -45,6 +46,11 @@ Turn the wheel over a knob or fader, or drag it; Shift makes fine steps and a do
 single samples. Loops, a beat grid that you correct while it plays (saved in the library as set by hand), and the length and shape of the transitions of a preview are
 there too. Right-click a control and choose MIDI Learn to move it with a controller; what it learns is in `~/.config/dj-organizer/midi.json`. The page's own tests:
 `node --test apps/desktop/ui-tests/*.test.mjs`.
+
+The Set builder takes only tracks with the tags you choose, never those with a tag you leave out, and can stay within playlists or avoid ones already played. Tags are
+suggested from genres and folder names and count only after you accept them. Draw the BPM and energy you want over the set, say how long you plan to play
+each track (60 minutes at 3:00 is 20 tracks; the player does not follow this time yet), keep the tracks you like and change the others. A saved set is an ordinary playlist that can be opened and changed again.
+On the command line: `dj-organizer build-set --minutes 60 --each 3:00 --tag Schranz --not-tag Hip-Hop --bpm-curve 0=150,60=160,100=152`.
 
 Keys come from dj-organizer's own analysis of the audio, unless you set one yourself. A key marked with `?` is one the analysis is not sure of: check it by ear. Keys in file tags are never used, only mentioned under `dj-organizer review`.
 

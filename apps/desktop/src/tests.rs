@@ -417,19 +417,16 @@ fn a_set_is_built_swapped_and_saved() {
     let slots = set["slots"].as_array().unwrap();
     assert_eq!(slots.len(), 3);
     assert!(slots[1]["reason"].as_str().unwrap().contains("BPM"));
-    // Swap the second: the others stay where they are.
-    let swapped = f.ok(
-        "build_set",
-        json!({
-            "tracks": 3,
-            "locks": [{"position": 1, "id": slots[0]["id"]}],
-            "exclude": [slots[1]["id"]],
-        }),
-    );
-    assert_eq!(swapped["slots"][0]["id"], slots[0]["id"]);
-    assert_ne!(swapped["slots"][1]["id"], slots[1]["id"]);
-
+    // Swap the second: what is offered fits between the others.
     let ids: Vec<&Value> = slots.iter().map(|s| &s["id"]).collect();
+    let others = f.ok(
+        "set_alternatives",
+        json!({"recipe": {"tracks": 3}, "ids": ids, "position": 2}),
+    );
+    assert_eq!(others.as_array().unwrap().len(), 2);
+    assert!(!ids.contains(&&others[0]["id"]));
+    assert!(others[0]["reason"].as_str().unwrap().contains("BPM"));
+
     f.ok("save_set", json!({"name": "Night", "ids": ids}));
     f.refused("save_set", json!({"name": "night", "ids": ids}));
     let list = f.ok("playlists", Value::Null)[0].clone();
