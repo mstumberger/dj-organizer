@@ -95,20 +95,24 @@ pub fn columns(blocks: &[Levels], most: usize) -> Vec<Column> {
         .collect()
 }
 
-/// The columns of mono sound.
-pub fn of_mono(samples: &[f32], rate: u32, most: usize) -> Vec<Column> {
+/// Samples of a block of mono sound, 5 ms.
+pub fn block(rate: u32) -> usize {
+    (rate as usize / 200).max(1)
+}
+
+/// The levels of every [`block`].
+pub fn of_mono(mut samples: impl Iterator<Item = f32>, rate: u32) -> Vec<Levels> {
     let mut bands = Bands::new(rate);
-    let blocks: Vec<Levels> = samples
-        .chunks((rate as usize / 200).max(1))
-        .map(|chunk| {
-            let mut block = Levels::default();
-            for &x in chunk {
-                bands.add(f64::from(x), &mut block);
-            }
-            block
-        })
-        .collect();
-    columns(&blocks, most)
+    let mut blocks = Vec::new();
+    while let Some(first) = samples.next() {
+        let mut block = Levels::default();
+        bands.add(f64::from(first), &mut block);
+        for x in samples.by_ref().take(self::block(rate) - 1) {
+            bands.add(f64::from(x), &mut block);
+        }
+        blocks.push(block);
+    }
+    blocks
 }
 
 #[cfg(test)]
@@ -127,7 +131,7 @@ mod tests {
     #[test]
     fn each_tone_lands_in_its_band() {
         for (hz, band) in [(60.0, 1), (1_000.0, 2), (8_000.0, 3)] {
-            let column = of_mono(&tone(hz, 0.8, 44_100), 44_100, 10)[5];
+            let column = columns(&of_mono(tone(hz, 0.8, 44_100).into_iter(), 44_100), 10)[5];
             assert!(column[0] > 195, "{hz}: {column:?}");
             for other in 1..4 {
                 if other == band {
@@ -141,9 +145,15 @@ mod tests {
 
     #[test]
     fn short_and_silent_sound() {
-        assert!(of_mono(&[], 8_000, 10).is_empty());
-        assert_eq!(of_mono(&[0.0; 80], 8_000, 10), [[0; 4]; 2]);
+        assert!(of_mono([].into_iter(), 8_000).is_empty());
+        assert_eq!(
+            columns(&of_mono([0.0; 80].into_iter(), 8_000), 10),
+            [[0; 4]; 2]
+        );
         // Too slow a rate for the upper edge still gives numbers.
-        assert_eq!(of_mono(&tone(100.0, 0.5, 4_000), 4_000, 4).len(), 4);
+        assert_eq!(
+            columns(&of_mono(tone(100.0, 0.5, 4_000).into_iter(), 4_000), 4).len(),
+            4
+        );
     }
 }

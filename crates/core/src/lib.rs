@@ -4,6 +4,7 @@ mod db;
 mod key;
 mod layout;
 mod shown;
+pub mod structure;
 pub mod wave;
 
 pub use db::{Library, SCHEMA_VERSION};

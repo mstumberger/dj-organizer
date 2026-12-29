@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use dj_organizer_core::rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use dj_organizer_core::{CamelotKey, ShownName, shown_name, wave::Column};
+use dj_organizer_core::{CamelotKey, ShownName, shown_name, structure::METHOD, wave::Column};
 
 use crate::keys::KeySource;
-use crate::{AnalysisError, Both, Expected, Loudness, WAVE_BYTES};
+use crate::{AnalysisError, Both, Expected, Loudness, Sound, WAVE_BYTES, cues};
 
 /// Stored with every row; raise the last number when stored values change meaning.
 pub const ENGINE: &str = "stratum-dsp 2.2 + beatgrid 0.1, dj-organizer 2";
@@ -36,11 +36,13 @@ pub struct Analysis {
     pub review_reason: Option<String>,
     pub wave: Vec<Column>,
     pub loudness: Loudness,
+    pub sound: Sound,
 }
 
 /// The small waveforms, with the loudness (LUFS) and true peak (dBTP) of the file, in a table of
-/// their own: a library without it still reads.
+/// their own, and the tables of the cues: a library without them still reads.
 pub fn prepare(conn: &Connection) -> dj_organizer_core::rusqlite::Result<()> {
+    conn.execute_batch(cues::TABLES)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS waveforms (
             file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
@@ -97,6 +99,7 @@ pub fn combine(both: &Both, expected: Expected) -> Analysis {
         review_reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
         wave: both.wave.clone(),
         loudness: both.loudness,
+        sound: both.sound.clone(),
     }
 }
 
@@ -183,8 +186,28 @@ pub fn save(conn: &Connection, file_id: i64, a: &Analysis) -> Result<(), Analysi
             unsettled(a.review_reason.as_deref(), grid_manual, key_manual),
         ],
     )?;
+    // The parts go with the grid that is stored now, which may be the user's.
+    let (bpm, first) = grid(&tx, file_id)?.unwrap_or_default();
+    let parts = a.sound.structure(bpm, first);
+    cues::store_structure(&tx, file_id, &parts)?;
+    let mut mine = cues::load(&tx, file_id)?;
+    mine.refresh(&parts.points);
+    cues::store(&tx, file_id, &mine)?;
     tx.commit()?;
     Ok(())
+}
+
+/// The stored grid, in seconds.
+fn grid(
+    conn: &Connection,
+    file_id: i64,
+) -> dj_organizer_core::rusqlite::Result<Option<cues::Grid>> {
+    let sql = "SELECT bpm, first_beat_ms FROM analysis WHERE file_id = ?1";
+    let row = conn.query_row(sql, [file_id], |r| {
+        let (bpm, first) = (r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?);
+        Ok(bpm.zip(first.map(|ms| ms / 1000.0)))
+    });
+    Ok(row.optional()?.flatten())
 }
 
 fn path_of(bytes: Vec<u8>) -> PathBuf {
@@ -195,7 +218,7 @@ fn path_of(bytes: Vec<u8>) -> PathBuf {
 pub type Files = Vec<(i64, PathBuf)>;
 
 /// Files to analyse. `paths` (files or folders) restrict the choice; without `all`, files that
-/// already have a result from this engine and a waveform are left out. Also returns the paths that
+/// already have a result from this engine, a waveform and their parts are left out. Also returns the paths that
 /// match nothing. Reads only.
 pub fn targets(
     conn: &Connection,
@@ -209,8 +232,15 @@ pub fn targets(
     } else {
         "0".to_owned()
     };
+    let parts = if cues::has_cues(conn)? {
+        format!(
+            "EXISTS(SELECT 1 FROM structures s WHERE s.file_id = f.id AND s.method = '{METHOD}')"
+        )
+    } else {
+        "0".to_owned()
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT f.id, f.path, a.engine, {drawn} FROM files f LEFT JOIN analysis a ON a.file_id = f.id
+        "SELECT f.id, f.path, a.engine, {drawn} AND {parts} FROM files f LEFT JOIN analysis a ON a.file_id = f.id
          WHERE f.state = 'present' AND f.skip_reason IS NULL ORDER BY f.path",
     ))?;
     let rows = stmt
@@ -445,10 +475,18 @@ pub fn edit_grid(
         // Keep it beat 1: move on by whole bars.
         first = first.rem_euclid(240_000.0 / bpm);
     }
+    let old = grid(conn, file_id)?;
+    // Several edits may already be one transaction.
+    let single = conn.is_autocommit();
+    let tx = single.then(|| conn.unchecked_transaction()).transpose()?;
     conn.execute(
         "UPDATE analysis SET bpm = ?2, first_beat_ms = ?3, grid_manual = 1, review_reason = ?4 WHERE file_id = ?1",
         params![file_id, bpm, first, unsettled(reason.as_deref(), true, key_manual)],
     )?;
+    cues::grid_moved(conn, file_id, old, (bpm, first / 1000.0))?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok((bpm, first))
 }
 
@@ -484,7 +522,7 @@ mod tests {
     use dj_organizer_core::Library;
 
     use super::*;
-    use crate::Estimate;
+    use crate::{Estimate, arrange};
 
     fn library() -> Library {
         let lib = Library::open_in_memory().unwrap();
@@ -529,6 +567,55 @@ mod tests {
         assert_eq!(new().len(), all);
         lib.conn().execute("DROP TABLE waveforms", []).unwrap();
         assert_eq!(new().len(), all);
+        // Without its parts, or with the ones another method found.
+        for sql in [
+            "UPDATE structures SET method = 'parts 0'",
+            "DELETE FROM structures",
+            "DROP TABLE structures",
+        ] {
+            save(lib.conn(), id, &result(140.0, "8A")).unwrap();
+            assert_eq!(new().len(), all - 1);
+            lib.conn().execute(sql, []).unwrap();
+            assert_eq!(new().len(), all, "{sql}");
+        }
+    }
+
+    #[test]
+    fn parts_and_cues_are_stored_with_the_grid_that_counts() {
+        let lib = library();
+        let c = lib.conn();
+        let sound = arrange::track("16p 64kbh 16p", 150.0, 0.5, 0.9, 11_025);
+        let mut a = result(150.0, "8A");
+        a.sound = Sound {
+            blocks: dj_organizer_core::wave::of_mono(sound.into_iter(), 11_025),
+            step: 55.0 / 11_025.0,
+            start: 0.026,
+        };
+        a.first_beat_ms = Some(526.0);
+        save(c, 1, &a).unwrap();
+        let at = |slot| cues::load(c, 1).unwrap().get(slot).map(|c| c.at);
+        let is = |slot, want: f64| (at(slot).unwrap() - want).abs() < 1e-6;
+        assert!(is(0, 0.526 + 25.6) && is(2, 0.526 + 128.0));
+        // Set by hand two beats later: the next analysis keeps that grid.
+        let first_beat_ms = Some(1326.0);
+        let edit = GridEdit {
+            first_beat_ms,
+            ..GridEdit::default()
+        };
+        edit_grid(c, 1, edit).unwrap();
+        save(c, 1, &a).unwrap();
+        let parts = cues::load_structure(c, 1).unwrap().unwrap();
+        assert!(
+            parts
+                .phrase
+                .is_some_and(|p| ((p - 1.326) / 1.6 - ((p - 1.326) / 1.6).round()).abs() < 1e-6)
+        );
+        assert!(at(0).is_some() && at(2).is_some());
+        // A track without a grid has no parts, and is done.
+        a.bpm = None;
+        save(c, 2, &a).unwrap();
+        assert_eq!(cues::load(c, 2).unwrap(), cues::Cues::default());
+        assert!(cues::load_structure(c, 2).unwrap().unwrap().note.is_some());
     }
 
     #[test]
@@ -549,6 +636,7 @@ mod tests {
                 lufs: Some(-9.0),
                 peak_db: Some(0.5),
             },
+            sound: Sound::default(),
         };
         let a = combine(&both, Expected::new(145.0, 165.0).unwrap());
         assert_eq!(a.bpm, Some(128.0));
@@ -575,6 +663,7 @@ mod tests {
                 lufs: Some(-9.5),
                 peak_db: None,
             },
+            sound: Sound::default(),
         }
     }
 
@@ -726,6 +815,7 @@ mod tests {
             tag_key: "4A".parse().ok(),
             wave: Vec::new(),
             loudness: Loudness::default(),
+            sound: Sound::default(),
         };
         // Neither the tag nor the other engines have a say in the key.
         let sure = combine(&both(e(140.0, "8A"), e(140.0, "2B")), Expected::default());
