@@ -1,6 +1,7 @@
 import { app, call, chooseHome, message } from './app.js';
 import { h } from './dom.js';
 import './decks.js';
+import './fullscreen.js';
 import { library } from './library.js';
 import { duplicates } from './duplicates.js';
 import { playlists } from './playlists.js';

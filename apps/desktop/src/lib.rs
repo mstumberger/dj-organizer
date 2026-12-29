@@ -8,7 +8,10 @@ mod hands;
 mod jobs;
 mod library;
 mod playlists;
+mod setlists;
 mod sets;
+mod setsearch;
+mod settings;
 mod tags;
 mod usb;
 
@@ -117,6 +120,8 @@ pub struct App {
     cancel: AtomicBool,
     /// Counts set searches; only the newest goes on.
     pub(crate) searches: AtomicU64,
+    /// The tracks of the open search box of the set builder.
+    finder: Mutex<Option<setsearch::Finder>>,
     stop_analysis: AtomicBool,
     /// Tracks analysed at once, from the cores and the memory free at the start.
     workers: usize,
@@ -128,7 +133,7 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Settings {
     home: PathBuf,
 }
@@ -183,6 +188,7 @@ impl App {
             jobs: Mutex::default(),
             cancel: AtomicBool::new(false),
             searches: AtomicU64::new(0),
+            finder: Mutex::default(),
             stop_analysis: AtomicBool::new(false),
             workers: dj_organizer_analysis::default_workers(),
         }
@@ -229,8 +235,10 @@ impl App {
             "save_set" => args(a).and_then(|a| self.save_set(a)),
             "set_sources" => args(a).and_then(|a| self.set_sources(a)),
             "check_set" => args(a).and_then(|a| self.check_set(a)),
-            "set_alternatives" => args(a).and_then(|a| self.set_alternatives(a)),
+            "set_search" => args(a).and_then(|a| self.set_search(a)),
             "saved_sets" => self.saved_sets(),
+            "open_playlist" => args(a).and_then(|a| self.open_playlist(a)),
+            "open_list_file" => args(a).and_then(|a| self.open_list_file(a)),
             "open_set" => args(a).and_then(|a| self.open_set(a)),
             "tags" => self.tags(),
             "tags_of" => args(a).and_then(|a| self.tags_of(a)),
@@ -370,7 +378,7 @@ impl App {
         ))
     }
 
-    /// Folder names only, for the folder chooser.
+    /// Folder names, and playlist files where they are asked for, for the choosers.
     fn folders(&self, a: FoldersArgs) -> anyhow::Result<Value> {
         let start = a
             .path
@@ -381,24 +389,33 @@ impl App {
             .ancestors()
             .find(|p| p.is_dir())
             .unwrap_or(Path::new("/"));
-        let entries =
-            fs::read_dir(dir).with_context(|| format!("{} cannot be opened", dir.display()))?;
-        let mut names: Vec<String> = entries
+        let entries: Vec<fs::DirEntry> = fs::read_dir(dir)
+            .with_context(|| format!("{} cannot be opened", dir.display()))?
             .filter_map(Result::ok)
-            .filter(|e| e.path().is_dir())
-            // A name that is not text cannot come back from the page unchanged.
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| !n.starts_with('.') && printable(n) == *n)
             .collect();
-        names.sort_by_key(|n| n.to_lowercase());
-        let folders: Vec<Value> = names
-            .iter()
-            .map(|n| json!({"name": n, "path": dir.join(n).to_string_lossy()}))
-            .collect();
+        let named = |wanted: &dyn Fn(&Path) -> bool| -> Vec<Value> {
+            let mut names: Vec<String> = entries
+                .iter()
+                .filter(|e| wanted(&e.path()))
+                // A name that is not text cannot come back from the page unchanged.
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| !n.starts_with('.') && printable(n) == *n)
+                .collect();
+            names.sort_by_key(|n| n.to_lowercase());
+            let row = |n: &String| json!({"name": n, "path": dir.join(n).to_string_lossy()});
+            names.iter().map(row).collect()
+        };
+        let folders = named(&|p| p.is_dir());
+        let lists = if a.lists {
+            named(&|p| setlists::is_list(p) && p.is_file())
+        } else {
+            Vec::new()
+        };
         Ok(json!({
             "path": dir.to_string_lossy(),
             "parent": dir.parent().map(|p| p.to_string_lossy()),
             "folders": folders,
+            "lists": lists,
         }))
     }
 
@@ -420,14 +437,8 @@ impl App {
             })?;
         }
         ensure!(home.is_dir(), "{} is not a folder", home.display());
-        if let Some(dir) = self.config.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::write(
-            &self.config,
-            serde_json::to_vec(&Settings { home: home.clone() })?,
-        )
-        .context("the choice could not be saved")?;
+        settings::save(&self.config, "home", serde_json::to_value(&home)?)
+            .context("the choice could not be saved")?;
         // The ids on the decks belong to the old library.
         let _quiet = self.quiet();
         self.player.clear();
@@ -445,6 +456,9 @@ impl App {
 #[derive(Deserialize)]
 struct FoldersArgs {
     path: Option<String>,
+    /// Also the playlist files.
+    #[serde(default)]
+    lists: bool,
 }
 
 #[derive(Deserialize)]

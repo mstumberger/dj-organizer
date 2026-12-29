@@ -420,9 +420,10 @@ fn a_set_is_built_swapped_and_saved() {
     // Swap the second: what is offered fits between the others.
     let ids: Vec<&Value> = slots.iter().map(|s| &s["id"]).collect();
     let others = f.ok(
-        "set_alternatives",
-        json!({"recipe": {"tracks": 3}, "ids": ids, "position": 2}),
-    );
+        "set_search",
+        json!({"recipe": {"tracks": 3}, "ids": ids, "place": "replace", "position": 2}),
+    )["rows"]
+        .clone();
     assert_eq!(others.as_array().unwrap().len(), 2);
     assert!(!ids.contains(&&others[0]["id"]));
     assert!(others[0]["reason"].as_str().unwrap().contains("BPM"));

@@ -1152,6 +1152,7 @@ dependencies = [
  "dj-organizer-setbuild",
  "dj-organizer-tags",
  "dj-organizer-usb",
+ "gtk",
  "serde",
  "serde_json",
  "tauri",

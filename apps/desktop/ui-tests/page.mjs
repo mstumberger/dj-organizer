@@ -17,7 +17,17 @@ globalThis.Node = class extends EventTarget {
   clientWidth = 800;
   clientHeight = 400;
   words = '';
-  classList = { toggle() {}, add() {}, remove() {} };
+  #classes = new Set();
+  classList = {
+    add: (name) => this.#classes.add(name),
+    remove: (name) => this.#classes.delete(name),
+    contains: (name) => this.#classes.has(name),
+    toggle: (name, on = !this.#classes.has(name)) => (on ? this.#classes.add(name) : this.#classes.delete(name)),
+  };
+  // Node forgets that `true` means capture when a listener is taken away.
+  removeEventListener(type, listener, options) {
+    super.removeEventListener(type, listener, typeof options === 'boolean' ? { capture: options } : options);
+  }
   get isConnected() {
     return this === document.body || Boolean(this.parentNode?.isConnected);
   }

@@ -1,14 +1,19 @@
-import { app, ask, call, chooseHome, message, pickTrack, trackName } from './app.js';
+import { app, ask, call, chooseFolder, chooseHome, confirm, dialog, message, trackName } from './app.js';
 import { count, empty, h, keyChip, minutes } from './dom.js';
 import { deckButtons, mixButtons, mixFrom } from './decks.js';
+import { drag } from './drag.js';
+import { finder, off } from './finder.js';
 import { flowEditor, preset, PRESETS } from './flow.js';
 import { lengths, seconds, touch } from './length.js';
+import { choose, gather, insert, replace, same, step, without } from './order.js';
+import { setKey } from './setkeys.js';
 import { tagManager, tagSelect } from './tags.js';
 
 const VERSIONS = 20;
 /** Tracks of this many tries are not taken again when the others are changed. */
 const TRIES = 5;
 const TIMES = [120, 180, 240];
+const OUT = 'Only out of this set. The file, the library and other playlists stay as they are.';
 
 const remembered = () => {
   const each = Number(localStorage.getItem('set-each'));
@@ -33,24 +38,40 @@ const fresh = () => ({
   wish: null,
   seed: 0,
   tries: [],
+  // Tracks taken out by hand: a search does not bring them back.
+  removed: [],
   // Tracks the user keeps: position (from 1) and id.
   kept: [],
   slots: null,
   leftOut: 0,
   untrusted: 0,
-  // The saved set this one was opened from.
+  // First and last BPM of the line a steady rise follows.
+  line: null,
+  // The list this was opened from: { id, name, over, gone }. `over`: it is a playlist and no saved set yet,
+  // `gone`: how many of its tracks are not shown here.
   saved: null,
+  // What the opened list had that is not here: { name, left, by_name }.
+  notice: null,
 });
 
-const view = { home: null, tags: false, now: fresh(), versions: [], at: -1, name: '' };
+const view = { home: null, tags: false, now: fresh(), versions: [], at: -1, name: '', picked: new Set(), wanted: null, folder: '/mnt' };
 /** Counts requests, so that an answer that comes too late is not shown. */
 let asked = 0;
+/** The keys of the screen that is open. */
+let keys = null;
+document.addEventListener('keydown', (e) => keys?.(e));
 
 /** Puts children in place of the old ones; gaps are left out. */
 const put = (el, ...children) => el.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== ''));
+/** Opens a playlist here, from another screen. */
+export function openInSets(id) {
+  view.wanted = id;
+  app.go('sets');
+}
 const number = (v) => (v === '' || v === null ? null : Number(v));
 
 export async function sets(box) {
+  keys = null;
   if (!app.state.home_exists || !app.state.tracks) {
     box.append(empty('Nothing to build from yet', 'Choose the master folder, scan your music and analyse it in the Library.',
       app.state.home_exists
@@ -58,7 +79,8 @@ export async function sets(box) {
         : h('button', { type: 'button', class: 'primary', onclick: chooseHome }, 'Choose master folder')));
     return;
   }
-  if (view.home !== app.state.home) Object.assign(view, { home: app.state.home, tags: false, now: fresh(), versions: [], at: -1, name: '' });
+  if (view.home !== app.state.home) Object.assign(view, { home: app.state.home, tags: false, now: fresh(), versions: [], at: -1, name: '', picked: new Set() });
+  if (view.wanted) view.tags = false;
   if (view.tags) {
     await tagManager(box, () => {
       view.tags = false;
@@ -71,6 +93,8 @@ export async function sets(box) {
   const [lists, tags, saved] = await Promise.all([ask('playlists', {}), ask('tags', {}), ask('saved_sets', {})]);
   let info = null;
   let waiting = null;
+  // A change by hand is on its way to Rust and back.
+  let changing = false;
   const form = h('form', { class: 'recipe', id: 'recipe', onsubmit: (e) => {
     e.preventDefault();
     search();
@@ -110,6 +134,7 @@ export async function sets(box) {
       last: s.last?.id ?? null,
       locks: s.kept,
       tired: s.tries.flat(),
+      removed: s.removed,
       trusted_keys: s.trusted,
       master_tempo: s.tempo,
       seed: s.seed,
@@ -128,11 +153,13 @@ export async function sets(box) {
   };
   const travel = (by) => {
     asked++;
+    const { removed } = view.now;
     view.at += by;
     view.now = structuredClone(view.versions[view.at]);
     waiting = null;
     trouble.replaceChildren();
     drawAll();
+    if (!same(removed, view.now.removed)) countUsable();
   };
 
   // ---- searching
@@ -158,7 +185,7 @@ export async function sets(box) {
       drawBar();
       return false;
     }
-    Object.assign(view.now, { slots: made.slots, leftOut: made.left_out, untrusted: made.untrusted });
+    Object.assign(view.now, { slots: made.slots, line: made.line, leftOut: made.left_out, untrusted: made.untrusted });
     commit();
     drawSet();
     return true;
@@ -182,17 +209,64 @@ export async function sets(box) {
     if (!(await search({ tracks: s.slots.length })) && own === asked) Object.assign(view.now, before);
   }
 
-  /** The set in a new order or with another track. */
-  async function byHand(order) {
-    const own = ++asked;
-    const seen = await ask('check_set', { recipe: recipe(), ids: order });
-    if (!seen || own !== asked) return false;
+  /** The set in a new order or with other tracks: one step for Undo. `taken` is a track chosen by hand,
+   * `gone` are those removed by hand. */
+  async function byHand(order, { taken = null, gone = [] } = {}) {
+    if (changing) return false;
     const s = view.now;
-    s.slots = seen.slots;
-    s.kept = s.kept.map((k) => ({ id: k.id, position: order.indexOf(k.id) + 1 })).filter((k) => k.position);
+    const before = { kept: s.kept, first: s.first, last: s.last, tracks: s.tracks, each: s.each, given: s.given, removed: s.removed };
+    const kept = taken === null ? s.kept : [...s.kept.filter((k) => k.id !== taken), { id: taken }];
+    s.kept = kept.map((k) => ({ id: k.id, position: order.indexOf(k.id) + 1 })).filter((k) => k.position);
+    // What is done by hand goes before the track that was asked for at an end.
+    const now = ids();
+    for (const [end, at] of [['first', 0], ['last', -1]]) {
+      const wanted = s[end]?.id;
+      if (order.at(at) !== wanted && (now.at(at) === wanted || order.at(at) === taken || gone.includes(wanted))) s[end] = null;
+    }
+    // Put back by hand, a track is no longer a removed one.
+    s.removed = [...s.removed, ...gone].filter((id) => !order.includes(id));
+    // One more or one less changes the length of the set, not the time of each track.
+    if (order.length !== s.slots.length) Object.assign(s, { each: known().each, tracks: order.length, given: ['each', 'tracks'] });
+    const own = ++asked;
+    clearTimeout(waiting);
+    bar.classList.remove('searching');
+    changing = true;
+    const seen = await ask('check_set', { recipe: recipe(), ids: order });
+    changing = false;
+    if (!seen || own !== asked) {
+      Object.assign(s, before);
+      return false;
+    }
+    Object.assign(s, { slots: seen.slots, line: seen.line });
     commit();
+    if (s.first !== before.first || s.last !== before.last || s.tracks !== before.tracks) drawForm();
+    if (!same(s.removed, before.removed)) countUsable();
+    trouble.replaceChildren();
     drawSet();
     return true;
+  }
+  /** `row` of the search box at a place: { row } or { gap }, from 0. */
+  async function takeTrack(row, to) {
+    const all = ids();
+    const order = to.gap === undefined ? replace(all, row.id, to.row) : insert(all, row.id, to.gap);
+    if (!same(all, order) && !(await byHand(order, { taken: row.id }))) return;
+    focusRow(row.id, '.swap');
+  }
+  /** Moves tracks together; `focus` is the one whose button was used. */
+  async function moveTracks(order, focus, button) {
+    if (same(ids(), order) || !(await byHand(order))) return;
+    focusRow(focus, button);
+  }
+  /** Takes tracks out of this set; nothing else changes. */
+  async function removeTracks(gone, button) {
+    const { left, next } = without(ids(), gone);
+    if (!left.length) return void message('A set needs at least one track. Press New set to start again.', 'note');
+    if (left.length < ids().length && await byHand(left, { gone })) focusRow(next, button);
+  }
+  function focusRow(id, button) {
+    const el = list.querySelectorAll('.setlist > li')[ids().indexOf(id)]?.querySelector(button);
+    (el?.disabled ? el.parentElement.querySelector('button:not(:disabled)') : el)?.focus({ preventScroll: true });
+    el?.closest('li').scrollIntoView({ block: 'nearest' });
   }
 
   function blocked({ blocked: { from, to, fixes }, why }) {
@@ -249,7 +323,13 @@ export async function sets(box) {
     ].filter(([n]) => n);
     put(usable, 
       h('p', {}, h('strong', { class: 'num' }, seen.usable.toLocaleString('en')), ` of ${count(seen.total, 'track')} can be used`),
-      why.length ? h('ul', {}, why.map(([n, text]) => h('li', {}, h('span', { class: 'num' }, n.toLocaleString('en')), ` ${text}`))) : '');
+      why.length ? h('ul', {}, why.map(([n, text]) => h('li', {}, h('span', { class: 'num' }, n.toLocaleString('en')), ` ${text}`))) : '',
+      seen.removed ? h('p', { class: 'dim' }, `${count(seen.removed, 'track')} you removed ${seen.removed === 1 ? 'stays' : 'stay'} out of this set. `,
+        h('button', { type: 'button', class: 'plain', onclick: () => {
+          view.now.removed = [];
+          note();
+          countUsable();
+        } }, 'Allow again')) : '');
     drawLength();
     drawFlow();
   }
@@ -327,12 +407,27 @@ export async function sets(box) {
     };
     const pinned = (name, label) => {
       const pick = async () => {
-        const row = await pickTrack(label);
-        if (!row) return;
-        // The name as the set shows it: a file without a title gets one from its file name.
-        const seen = await ask('set_sources', { [name]: row.id });
-        s[name] = seen?.[name] ?? row;
+        let chosen = null;
+        const box = finder({
+          label: `Search a track for: ${label}`,
+          find: (search, again) => ({ recipe: recipe(), ids: s.slots ? ids() : [], place: 'any', search, fresh: again }),
+          word: (row) => (row.usable ? 'Use' : null),
+          take: (row) => {
+            chosen = row;
+            box.el.closest('dialog').close();
+          },
+          close: () => box.el.closest('dialog').close(),
+        });
+        const done = dialog(label, box.el, [{ label: 'Cancel', value: null }]);
+        box.el.closest('dialog').classList.add('wide');
+        box.focus();
+        await done;
+        if (!chosen) return;
+        s[name] = chosen;
+        const back = s.removed.includes(chosen.id);
+        s.removed = s.removed.filter((id) => id !== chosen.id);
         drawForm();
+        if (back) countUsable();
       };
       return h('div', { class: 'field' }, label, h('div', { class: 'row tight' },
         h('button', { type: 'button', class: 'pick', onclick: pick }, s[name] ? trackName(s[name]) : 'Any track'),
@@ -397,7 +492,8 @@ export async function sets(box) {
     };
     const picked = h('select', { 'aria-label': 'Flow', onchange: () => choose(picked.value) },
       PRESETS.map(([name, label]) => h('option', { value: name }, label)),
-      s.flow === 'own' ? h('option', { value: 'own' }, 'Drawn by you') : null);
+      s.flow === 'own' ? h('option', { value: 'own' }, 'Drawn by you') : null,
+      s.flow === 'taken' ? h('option', { value: 'taken' }, 'As the playlist is') : null);
     picked.value = s.flow;
     put(flowRow, h('h2', {}, 'Flow'), picked,
       h('span', { class: 'hint grow' }, s.wish ? 'BPM goes down only where you draw it.' : 'BPM never falls. Move a point to draw your own.'));
@@ -405,8 +501,8 @@ export async function sets(box) {
   function drawFlow() {
     const s = view.now;
     const slots = s.slots ?? [];
-    const low = number(s.start) ?? slots[0]?.bpm ?? info?.bpm[0];
-    const high = number(s.end) ?? slots.at(-1)?.bpm ?? info?.bpm[1];
+    const low = number(s.start) ?? s.line?.[0] ?? info?.bpm[0];
+    const high = number(s.end) ?? s.line?.[1] ?? info?.bpm[1];
     const line = (a, b) => [{ at: 0, value: a }, { at: 1, value: b }];
     const long = slots.reduce((sum, x) => sum + x.played, 0) || (known().minutes ?? 60) * 60;
     flow.show({
@@ -431,11 +527,16 @@ export async function sets(box) {
     };
     const saveAs = async (id) => {
       const name = view.name.trim();
-      const done = await ask('save_set', { id, name, ids: ids(), recipe: recipe() });
+      const { gone = 0, over = false } = id ? s.saved : {};
+      if (gone && !(await confirm(`Save over ${s.saved.name}?`, [
+        `${count(gone, 'track')} of it ${gone === 1 ? 'is' : 'are'} not shown here and will leave the playlist.`,
+        'The files stay where they are.',
+      ], 'Save changes'))) return;
+      const done = await ask('save_set', { id, name, ids: ids(), recipe: recipe(), over });
       if (!done) return;
       message(id ? `${done.name} is saved.` : `Saved as playlist ${done.name}.`, 'note');
       if (done.warnings.length) message(done.warnings.slice(0, 8).join('\n'), 'note');
-      s.saved = { id: done.id, name: done.name };
+      s.saved = { id: done.id, name: done.name, gone: 0, over: false };
       note();
       view.name = '';
       await app.refresh(true);
@@ -463,15 +564,100 @@ export async function sets(box) {
     ] : null);
   }
   const saving = h('div', { class: 'row saving' });
+  /** The search box that is open, below the row it belongs to: only one at a time. */
+  let opened = null;
+  function closeSearch() {
+    opened?.where.replaceChildren();
+    opened = null;
+  }
+  /** `place` is "replace" for the track at `i`, or "insert" for a new one before it. Opens or closes. */
+  function openSearch(where, place, i, title, back) {
+    const again = opened?.where === where && opened.place === place;
+    closeSearch();
+    if (again) return;
+    const to = place === 'replace' ? { row: i } : { gap: i };
+    const made = finder({
+      label: title,
+      find: (search, fresh) => ({ recipe: recipe(), ids: ids(), place, position: i + 1, search, fresh }),
+      word: (row) => {
+        if (!row.usable || (place === 'replace' && row.at === i + 1)) return null;
+        if (row.at) return place === 'replace' ? 'Change places' : 'Move here';
+        return place === 'replace' ? 'Use' : 'Add';
+      },
+      take: (row) => takeTrack(row, to),
+      close: () => {
+        closeSearch();
+        back.focus();
+      },
+      grab: (e, row, handle) => drag(e, handle, { ...dropping(), label: trackName(row), onto: true, drop: (goal) => takeTrack(row, goal) }),
+    });
+    opened = { where, place, back };
+    where.replaceChildren(h('p', { class: 'hint' }, `${title}. Or drag one onto any track, or between two.`), made.el);
+    made.focus();
+    made.ready.then(() => where.scrollIntoView({ block: 'nearest' }));
+  }
+  /** The rows of the set for a drag. An open search box does not count to its row. */
+  const dropping = () => ({
+    list: list.querySelector('.setlist'),
+    scroller: box,
+    rows: () => [...list.querySelectorAll('.setlist > li')].map((el) => ({
+      el,
+      top: el.getBoundingClientRect().top,
+      bottom: el.lastElementChild.childElementCount ? el.lastElementChild.getBoundingClientRect().top : el.getBoundingClientRect().bottom,
+    })),
+  });
 
-  const off = (value, wanted, digits) => {
-    if (wanted === null || wanted === undefined) return null;
-    const by = value - wanted;
-    const text = `${by > 0 ? '+' : ''}${by.toFixed(digits)}`;
-    return h('small', { class: 'offby', title: `your flow asks for ${wanted.toFixed(digits)}` }, Number(by.toFixed(digits)) === 0 ? '=' : text);
-  };
+  // ---- tracks chosen to be moved together
+
+  const group = (id) => (view.picked.has(id) ? [...view.picked] : [id]);
+  const picks = h('span', { class: 'row tight' });
+  let lastPick = null;
+  function drawPicks() {
+    const all = ids();
+    list.querySelectorAll('.setlist > li').forEach((li, i) => {
+      const on = view.picked.has(all[i]);
+      li.classList.toggle('picked', on);
+      li.querySelector('.grip').setAttribute('aria-pressed', String(on));
+    });
+    put(picks, view.picked.size ? [
+      h('span', { role: 'status' }, `${count(view.picked.size, 'track')} selected`),
+      h('button', { type: 'button', class: 'plain', title: OUT, onclick: () => removeTracks([...view.picked], '.grip') }, 'Remove from set'),
+      h('button', { type: 'button', class: 'plain', onclick: clearPicks }, 'Clear'),
+    ] : null);
+  }
+  function clearPicks() {
+    view.picked.clear();
+    drawPicks();
+  }
+  function pick(i, range) {
+    const all = ids();
+    view.picked = choose(all, view.picked, i, lastPick, range);
+    lastPick = all[i];
+    drawPicks();
+  }
+
+  function drawNotice() {
+    const n = view.now.notice;
+    if (!n) return null;
+    const rows = (items, text) => h('ul', { class: 'paths' }, items.map((x) => h('li', {}, text(x))));
+    return h('div', { class: 'warnbox notice' },
+      n.left.length ? [
+        h('p', {}, h('strong', {}, `${count(n.left.length, 'track')} of ${n.name} ${n.left.length === 1 ? 'is' : 'are'} not here:`)),
+        rows(n.left, (x) => [x.name, h('span', { class: 'dim' }, ` - ${x.why}`)]),
+      ] : null,
+      n.by_name.length ? [
+        h('p', {}, h('strong', {}, `${count(n.by_name.length, 'track')} found by name and length, not by path. Check ${n.by_name.length === 1 ? 'it' : 'them'}:`)),
+        rows(n.by_name, (x) => [x.name, h('span', { class: 'dim' }, ` is ${x.found}`)]),
+      ] : null,
+      h('button', { type: 'button', onclick: () => {
+        view.now.notice = null;
+        note();
+        drawSet();
+      } }, 'Close this list'));
+  }
 
   function drawSet() {
+    closeSearch();
     drawBar();
     drawFlow();
     const s = view.now;
@@ -480,6 +666,8 @@ export async function sets(box) {
       return;
     }
     const { slots } = s;
+    const below = h('div', { class: 'others' });
+    const more = h('button', { type: 'button', onclick: () => openSearch(below, 'insert', slots.length, 'A new last track', more) }, 'Add track...');
     const guesses = slots.filter((x) => x.guess).length;
     const bad = slots.filter((x) => x.problem).length;
     const long = slots.reduce((sum, x) => sum + x.played, 0);
@@ -489,8 +677,16 @@ export async function sets(box) {
       h('div', { class: 'row' }, h('span', { class: 'grow' }, `${count(slots.length, 'track')}, ${minutes(long)} ${known().each === null ? 'of whole tracks' : 'planned'}.${drawn}`), mixButtons(ids())),
       bad ? h('p', { class: 'warn' }, `${count(bad, 'step')} marked below ${bad === 1 ? 'breaks' : 'break'} a rule.`) : null,
       guesses ? h('p', { class: 'warn' }, `${count(guesses, 'key')} marked ? ${guesses === 1 ? 'is' : 'are'} not sure. Check by ear.`) : null,
+      drawNotice(),
+      h('p', { class: 'hint' }, 'Drag a number to move its track, press it to choose several. Alt+Up and Alt+Down move too. Delete takes them out of this set only, no file is deleted.'),
       h('ol', { class: 'setlist' }, slots.map(row)),
+      h('div', { class: 'tail' }, more, below),
+      // Always as high, so that no row moves away under the pointer.
+      h('div', { class: 'picks' }, picks),
     ]);
+    const there = new Set(ids());
+    view.picked = new Set([...view.picked].filter((id) => there.has(id)));
+    drawPicks();
   }
 
   function row(x, i) {
@@ -503,13 +699,30 @@ export async function sets(box) {
       s.kept = s.kept.filter((k) => k.id !== x.id);
       if (on) s.kept.push({ position: i + 1, id: x.id });
     };
-    const move = async (by, button) => {
-      const order = [...all];
-      [order[i], order[i + by]] = [order[i + by], order[i]];
-      if (!(await byHand(order))) return;
-      const again = list.querySelectorAll('.setlist > li')[i + by]?.querySelector(button);
-      (again?.disabled ? again.parentElement.querySelector('button:not(:disabled)') : again)?.focus();
-    };
+    const move = (by, button) => moveTracks(step(all, group(x.id), by), x.id, button);
+    const grip = h('button', {
+      type: 'button',
+      class: 'plain grip num',
+      'aria-pressed': 'false',
+      'aria-label': `Track ${i + 1}, ${name}: choose to move`,
+      title: 'Drag to move. Press to choose more than one, with Shift up to here.',
+      onclick: (e) => pick(i, e.shiftKey),
+      onpointerdown: (e) => {
+        const moved = group(x.id);
+        drag(e, grip, {
+          ...dropping(),
+          label: moved.length > 1 ? `${moved.length} tracks` : name,
+          drop: ({ gap }) => moveTracks(gather(all, moved, gap), x.id, '.grip'),
+        });
+      },
+      onkeydown: (e) => {
+        const by = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+        if (by && e.altKey) move(by, '.grip');
+        else if (by) list.querySelectorAll('.grip')[i + by]?.focus();
+        else return;
+        e.preventDefault();
+      },
+    }, String(i + 1));
     const time = h('input', {
       type: 'text',
       class: `time${s.times[x.id] ? ' own' : ''}`,
@@ -531,32 +744,12 @@ export async function sets(box) {
         await byHand(all);
       },
     });
-    const swap = async () => {
-      if (under.children.length) return void under.replaceChildren();
-      const found = await ask('set_alternatives', { recipe: recipe(), ids: all, position: i + 1 });
-      if (!found) return;
-      const use = async (id) => {
-        const order = [...all];
-        order[i] = id;
-        keep(false);
-        s.kept.push({ position: i + 1, id });
-        await byHand(order);
-      };
-      put(under, 
-        h('p', { class: 'hint' }, found.length ? 'What fits best here. The one you take is kept.' : 'No other track can be used here.'),
-        h('ul', {}, found.map((o) => h('li', {},
-          h('button', { type: 'button', onclick: () => use(o.id), 'aria-label': `Use ${trackName(o)}` }, 'Use'),
-          h('div', { class: 'grow' }, h('div', {}, trackName(o)),
-            h('div', { class: 'reason' }, [o.reason, o.next && `then ${o.next}`].filter(Boolean).join('; '),
-              o.problem || o.next_problem ? h('span', { class: 'bad' }, ` ${[o.problem, o.next_problem].filter(Boolean).join('; ')}`) : null)),
-          h('span', { class: 'num' }, o.bpm.toFixed(1), off(o.bpm, o.wish_bpm, 1)),
-          keyChip(o.key, o.key_source, o.guess),
-          h('span', { class: 'num' }, String(o.energy), off(o.energy, o.wish_energy, 0)),
-          deckButtons(o)))));
-    };
-    return h('li', { class: `${kept ? 'kept' : ''}${x.problem ? ' bad' : ''}` },
+    const swap = h('button', { type: 'button', class: 'swap', onclick: () => openSearch(under, 'replace', i, `Instead of ${name}`, swap), 'aria-label': `Swap ${name}` }, 'Swap');
+    const add = h('button', { type: 'button', class: 'add', onclick: () => openSearch(under, 'insert', i + 1, `A new track after ${name}`, add), 'aria-label': `Add a track after ${name}` }, 'Add');
+    const remove = h('button', { type: 'button', class: 'remove', title: OUT, onclick: () => removeTracks([x.id], '.remove'), 'aria-label': `Remove ${name} from this set` }, 'Remove');
+    const lines = h('div', { class: 'both' },
       h('div', { class: 'line' },
-        h('span', { class: 'num dim' }, String(i + 1)),
+        grip,
         h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: kept, 'aria-label': `Keep ${name}`, onchange: (e) => {
           keep(e.target.checked);
           note();
@@ -572,13 +765,15 @@ export async function sets(box) {
       h('div', { class: 'line2' },
         h('div', { class: 'reason grow' }, x.reason, x.problem ? h('span', { class: 'bad' }, ` ${x.problem}`) : null),
         h('span', { class: 'row tight' },
-          h('button', { type: 'button', onclick: swap, 'aria-label': `Swap ${name}` }, 'Swap'),
+          swap,
+          add,
+          remove,
           h('span', { class: 'row tight' },
             h('button', { type: 'button', class: 'plain up', disabled: i === 0, onclick: () => move(-1, '.up'), 'aria-label': `Move up: ${name}` }, 'Up'),
             h('button', { type: 'button', class: 'plain down', disabled: i === all.length - 1, onclick: () => move(1, '.down'), 'aria-label': `Move down: ${name}` }, 'Down')),
           deckButtons(x),
-          mixFrom(all, i, name))),
-      under);
+          mixFrom(all, i, name))));
+    return h('li', { class: `${kept ? 'kept' : ''}${x.problem ? ' bad' : ''}` }, lines, under);
   }
 
   // ---- saved sets
@@ -586,9 +781,32 @@ export async function sets(box) {
   async function open(id) {
     const found = await ask('open_set', { id });
     if (!found) return;
+    show(found, { flow: found.recipe.wish.bpm.length ? 'own' : 'steady', saved: { id: found.id, name: found.name, gone: found.gone, over: false } });
+    if (found.notes.length) message(found.notes.join('\n'), 'note');
+  }
+  async function openPlaylist(id) {
+    const found = await ask('open_playlist', { id, each: remembered() });
+    if (!found) return;
+    const { name, left } = found;
+    show(found, { flow: 'taken', saved: { id, name, gone: left.length, over: true }, notice: left.length ? { name, left, by_name: [] } : null });
+  }
+  async function openFile() {
+    const path = await chooseFolder('Import a playlist file (.m3u, .m3u8)', view.folder, 'Open', true);
+    if (!path) return;
+    const found = await ask('open_list_file', { path, each: remembered() });
+    if (!found) return;
+    view.folder = path.slice(0, path.lastIndexOf('/')) || '/';
+    const { name, left, by_name } = found;
+    show(found, { flow: 'taken', notice: left.length || by_name.length ? { name, left, by_name } : null }, name);
+  }
+  /** A list that was opened, as a new step: Undo goes back to the set before it. */
+  function show(found, more, name = '') {
     const r = found.recipe;
     const typed = ['minutes', 'tracks', 'each'].filter((k) => r[k] !== null);
-    Object.assign(view, { versions: [], at: -1, name: '' });
+    view.name = name;
+    view.picked.clear();
+    asked++;
+    clearTimeout(waiting);
     view.now = {
       ...fresh(),
       sources: r.sources,
@@ -603,31 +821,59 @@ export async function sets(box) {
       step: r.max_step,
       tempo: r.master_tempo,
       trusted: r.trusted_keys,
-      first: found.first,
-      last: found.last,
-      flow: r.wish.bpm.length ? 'own' : 'steady',
+      first: found.first ?? null,
+      last: found.last ?? null,
       wish: r.wish.bpm.length ? r.wish : null,
       seed: r.seed,
       tries: r.tired.length ? [r.tired] : [],
+      removed: r.removed,
       kept: r.locks,
       slots: found.slots,
-      saved: { id: found.id, name: found.name },
+      line: found.line ?? null,
+      ...more,
     };
     commit();
-    if (found.notes.length) message(found.notes.join('\n'), 'note');
     trouble.replaceChildren();
     drawAll();
     countUsable();
   }
+
+  const others = (lists ?? []).filter((l) => !(saved ?? []).some((x) => x.id === l.id));
+  const options = (label, from) => (from.length
+    ? h('optgroup', { label }, from.map((l) => h('option', { value: l.id }, `${l.name} (${l.tracks})`))) : null);
+  const opener = h('select', { 'aria-label': 'Open a saved set or a playlist', onchange: () => {
+    const id = Number(opener.value);
+    opener.value = '';
+    if (id) (others.some((l) => l.id === id) ? openPlaylist : open)(id);
+  } }, h('option', { value: '' }, 'Open...'), options('Saved sets', saved ?? []), options('Playlists', others));
   const top = h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Set builder'),
-    saved?.length ? tagSelect(saved, 'Open a saved set...', open) : null,
+    lists?.length ? opener : null,
+    h('button', { type: 'button', onclick: openFile }, 'Import playlist file...'),
     h('button', { type: 'button', onclick: () => {
-      Object.assign(view, { now: fresh(), versions: [], at: -1, name: '' });
+      Object.assign(view, { now: fresh(), versions: [], at: -1, name: '', picked: new Set() });
       asked++;
       trouble.replaceChildren();
       drawAll();
       countUsable();
     } }, 'New set'));
+
+  keys = (e) => {
+    if (!box.isConnected) return;
+    const does = setKey(e, {
+      searching: Boolean(opened),
+      selected: view.picked.size > 0,
+      open: Boolean(document.querySelector('dialog[open], [role=menu], [data-midi].learning')),
+    });
+    if (!does) return;
+    e.preventDefault();
+    if (does === 'clear') clearPicks();
+    else if (does === 'remove') removeTracks([...view.picked], '.grip');
+    else {
+      const { back } = opened;
+      closeSearch();
+      back.focus();
+    }
+  };
 
   function drawAll() {
     bar.classList.remove('searching');
@@ -639,4 +885,9 @@ export async function sets(box) {
     h('div', { class: 'result' }, flowRow, flow.el, bar, trouble, list, saving)));
   drawAll();
   countUsable();
+  if (view.wanted) {
+    const id = view.wanted;
+    view.wanted = null;
+    await (others.some((l) => l.id === id) ? openPlaylist : open)(id);
+  }
 }

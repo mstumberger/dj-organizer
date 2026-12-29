@@ -50,6 +50,10 @@ there too. Right-click a control and choose MIDI Learn to move it with a control
 The Set builder takes only tracks with the tags you choose, never those with a tag you leave out, and can stay within playlists or avoid ones already played. Tags are
 suggested from genres and folder names and count only after you accept them. Draw the BPM and energy you want over the set, say how long you plan to play
 each track (60 minutes at 3:00 is 20 tracks; the player does not follow this time yet), keep the tracks you like and change the others. A saved set is an ordinary playlist that can be opened and changed again.
+Swap and Add open a search over all tracks: type words in any order, Enter takes one, Shift+Enter plays it on a free deck. Tracks that fit come first, the others say
+why not. Drag tracks by their number, or a search result onto a track or between two. Remove, or Delete on the selected tracks, takes them out of this set only: no file is deleted, and they stay out when you change the others, until you add them again. Open starts from any playlist, and Import playlist file from an .m3u or .m3u8;
+both stay as they are until you save over them. Without a start and end BPM a steady rise goes evenly through the tempos of your tracks.
+F11 or the button on the left switches full screen; Escape leaves it once no search, drag or selection is open.
 On the command line: `dj-organizer build-set --minutes 60 --each 3:00 --tag Schranz --not-tag Hip-Hop --bpm-curve 0=150,60=160,100=152`.
 
 Keys come from dj-organizer's own analysis of the audio, unless you set one yourself. A key marked with `?` is one the analysis is not sure of: check it by ear. Keys in file tags are never used, only mentioned under `dj-organizer review`.

@@ -1,6 +1,7 @@
 import { app, ask, chooseFolder, chooseHome, confirm, job, message, trackName } from './app.js';
 import { count, empty, h, keyChip, minutes } from './dom.js';
 import { deckButtons, mixButtons, mixFrom } from './decks.js';
+import { openInSets } from './sets.js';
 
 const view = { selected: null };
 
@@ -88,6 +89,7 @@ async function open(detail, focus) {
       h('label', { class: 'grow' }, h('span', { class: 'sr' }, 'Playlist name'), name),
       h('button', { type: 'submit' }, 'Rename'),
       h('span', { class: 'dim' }, count(list.tracks.length, 'track')),
+      h('button', { type: 'button', disabled: !ids.length, title: 'Look at its steps and change its tracks. The playlist stays as it is until you save over it.', onclick: () => openInSets(list.id) }, 'Open in set builder'),
       mixButtons(ids)),
     h('table', { class: 'tracks' },
       h('thead', {}, h('tr', {}, ['#', 'Track', 'BPM', 'Key', 'Length', 'Order', 'Preview'].map((t) => h('th', {}, t)))),
