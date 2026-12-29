@@ -1,0 +1,17 @@
+[package]
+name = "dj-organizer-midi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# MIDI ports of the system (MIT). On Linux through ALSA, which the sound output needs anyway.
+midir = "0.11.2"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

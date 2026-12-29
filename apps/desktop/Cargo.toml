@@ -16,6 +16,7 @@ dj-organizer-setbuild.workspace = true
 dj-organizer-usb.workspace = true
 dj-organizer-export.workspace = true
 dj-organizer-player.workspace = true
+dj-organizer-midi.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
