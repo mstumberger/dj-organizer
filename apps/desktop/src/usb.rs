@@ -4,12 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, ensure};
+use dj_organizer_core::paths::{plain, typed};
 use dj_organizer_export::bridge::{self, Bridge, Target};
+#[cfg(unix)]
+use dj_organizer_usb::udisks::Udisks;
 use dj_organizer_usb::{
     drive::{Approved, Drive, Identity, approve, judge, precious, reasons, short_name},
     eject::{self, Ejected},
     format, mounts,
-    udisks::Udisks,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,10 +28,53 @@ pub trait Disks: Send + Sync {
         label: &str,
     ) -> anyhow::Result<format::Report>;
     fn eject(&self, shown: &Identity, protected: &[PathBuf]) -> anyhow::Result<Ejected>;
+    /// What this program cannot do with drives on this system.
+    fn missing(&self) -> Option<Missing> {
+        None
+    }
+}
+
+/// What to do instead, in place of the buttons.
+#[derive(Debug, Clone, Copy)]
+pub struct Missing {
+    pub format: &'static str,
+    pub eject: &'static str,
 }
 
 pub struct System;
 
+/// Drives are listed and written to; the rest is left to Windows.
+#[cfg(windows)]
+impl System {
+    const MISSING: Missing = Missing {
+        format: "Formatting is not available on Windows yet. Players need one partition with an MBR \
+                 table and FAT32, best with 32 KB clusters. Windows Explorer can format sticks up to 32 GB \
+                 that way: choose FAT32 and an allocation unit of 32 kilobytes",
+        eject: "Ejecting is not available on Windows yet. Use \"Safely Remove Hardware\" of Windows \
+                before you unplug the stick",
+    };
+}
+
+#[cfg(windows)]
+impl Disks for System {
+    fn drives(&self) -> anyhow::Result<Vec<Drive>> {
+        mounts::sticks()
+    }
+
+    fn format(&self, _: &Approved, _: &[PathBuf], _: &str) -> anyhow::Result<format::Report> {
+        Err(anyhow!(Self::MISSING.format))
+    }
+
+    fn eject(&self, _: &Identity, _: &[PathBuf]) -> anyhow::Result<Ejected> {
+        Err(anyhow!(Self::MISSING.eject))
+    }
+
+    fn missing(&self) -> Option<Missing> {
+        Some(Self::MISSING)
+    }
+}
+
+#[cfg(unix)]
 impl Disks for System {
     fn drives(&self) -> anyhow::Result<Vec<Drive>> {
         Udisks::connect()?.drives()
@@ -101,7 +146,12 @@ fn allow(shown: &[Drive], protected: &[PathBuf], a: &FormatArgs) -> anyhow::Resu
     Ok(approved)
 }
 
-fn describe(drive: &Drive, all: &[Drive], protected: &[PathBuf]) -> Value {
+fn describe(
+    drive: &Drive,
+    all: &[Drive],
+    protected: &[PathBuf],
+    missing: Option<Missing>,
+) -> Value {
     let id = &drive.identity;
     let why = judge(drive, all, protected);
     let no_eject = eject::refusals(drive, protected);
@@ -115,12 +165,11 @@ fn describe(drive: &Drive, all: &[Drive], protected: &[PathBuf]) -> Value {
                 .iter()
                 .map(|m| {
                     json!({
-                        "path": m.to_str(),
+                        "path": m.to_str().map(plain),
                         "shown": show_path(m),
                         "rekordbox": m.join("PIONEER/rekordbox").is_dir(),
                         // Only such a place can take an export.
-                        "stick": v.kind == "vfat"
-                            && (m.starts_with("/run/media") || m.starts_with("/media")),
+                        "stick": mounts::takes_export(&v.kind, m),
                     })
                 })
                 .collect();
@@ -146,20 +195,22 @@ fn describe(drive: &Drive, all: &[Drive], protected: &[PathBuf]) -> Value {
         "no_eject": (!no_eject.is_empty()).then(|| reasons(&no_eject)),
         "precious": precious(drive).map(|p| lines(&p)),
         "needs_password": format::needs_password(id.size),
+        "missing": missing.map(|m| json!({"format": m.format, "eject": m.eject})),
     })
 }
 
 impl App {
     pub(crate) fn usb_drives(&self) -> anyhow::Result<Value> {
-        let all = self
-            .disks
-            .drives()
-            .context("The drives cannot be listed. Is the disk service (udisks2) running?")?;
+        let all = self.disks.drives().context(if cfg!(windows) {
+            "The drives cannot be listed."
+        } else {
+            "The drives cannot be listed. Is the disk service (udisks2) running?"
+        })?;
         let protected = protected(self.layout().root());
         let usb: Vec<Value> = all
             .iter()
             .filter(|d| d.bus == "usb")
-            .map(|d| describe(d, &all, &protected))
+            .map(|d| describe(d, &all, &protected, self.disks.missing()))
             .collect();
         let mut memory = self.memory();
         let token = memory.next();
@@ -168,6 +219,9 @@ impl App {
     }
 
     pub(crate) fn format(&self, a: FormatArgs, report: &mut Report) -> anyhow::Result<Value> {
+        if let Some(m) = self.disks.missing() {
+            return Err(anyhow!("Nothing was erased. {}.", m.format));
+        }
         let _job = self.job("Formatting", Stop::KeepWindow)?;
         let label = format::label(&a.label)?;
         let protected = protected(self.layout().root());
@@ -202,6 +256,9 @@ impl App {
     }
 
     pub(crate) fn eject(&self, a: EjectArgs, report: &mut Report) -> anyhow::Result<Value> {
+        if let Some(m) = self.disks.missing() {
+            return Err(anyhow!("Nothing was ejected. {}.", m.eject));
+        }
         let _job = self.job("Ejecting", Stop::KeepWindow)?;
         let protected = protected(self.layout().root());
         let shown = {
@@ -234,7 +291,7 @@ impl App {
     pub(crate) fn export(&self, a: ExportArgs, report: &mut Report) -> anyhow::Result<Value> {
         ensure!(!a.playlists.is_empty(), "Tick at least one playlist.");
         let _job = self.job("Writing the stick", Stop::KeepWindow)?;
-        let mount = mounts::stick(Path::new(&a.mount))?;
+        let mount = mounts::stick(&typed(&a.mount))?;
         let bridge = Bridge::find()?;
         let s = self.session()?;
         let names = a

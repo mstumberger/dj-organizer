@@ -1,15 +1,18 @@
-use std::{
-    io::{IsTerminal, Write, stdin, stdout},
-    path::{Path, PathBuf},
-};
+#[cfg(unix)]
+use std::io::{IsTerminal, Write, stdin, stdout};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail, ensure};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{bail, ensure};
 use clap::Subcommand;
 use dj_organizer_core::{Library, MasterLayout};
 use dj_organizer_export::bridge::{self, Bridge, Progress, Target};
+use dj_organizer_usb::{drive::Drive, mounts, printable};
+#[cfg(unix)]
 use dj_organizer_usb::{
-    drive::{Drive, approve, judge, precious, reasons, short_name},
-    eject, format, mounts, printable,
+    drive::{approve, judge, precious, reasons, short_name},
+    eject, format,
     udisks::Udisks,
 };
 
@@ -37,7 +40,11 @@ pub enum Command {
     Export {
         #[arg(required = true)]
         playlists: Vec<String>,
-        /// Where the stick is mounted, for example /run/media/me/DJORGANIZER.
+        #[cfg_attr(
+            unix,
+            doc = "Where the stick is mounted, for example /run/media/me/DJORGANIZER."
+        )]
+        #[cfg_attr(windows, doc = "The drive of the stick, for example E:")]
         #[arg(long, value_name = "MOUNT")]
         to: PathBuf,
     },
@@ -56,8 +63,32 @@ pub fn run(layout: &MasterLayout, command: Command) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn drives(_: &MasterLayout) -> anyhow::Result<()> {
+    let sticks = mounts::sticks()?;
+    for stick in &sticks {
+        print!("{}", describe(stick));
+    }
+    println!("{} sticks; other drives are never offered", sticks.len());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn erase(_: &MasterLayout, _: &Path, _: &str, _: bool) -> anyhow::Result<()> {
+    bail!(
+        "formatting is not available on Windows yet, nothing was erased. Players need an MBR table and \
+         FAT32: format the stick in Windows Explorer with FAT32 and 32 kilobytes"
+    )
+}
+
+#[cfg(windows)]
+fn close(_: &MasterLayout, _: &Path) -> anyhow::Result<()> {
+    bail!("ejecting is not available on Windows yet: use \"Safely Remove Hardware\" of Windows")
+}
+
 /// Paths a formatted drive must not hold. Links are followed, so a master folder that is
 /// linked onto a USB drive counts too.
+#[cfg(unix)]
 fn protected(layout: &MasterLayout) -> Vec<PathBuf> {
     let root = layout.root().to_owned();
     let real = root.canonicalize().ok();
@@ -104,6 +135,7 @@ fn describe(drive: &Drive) -> String {
     text.lines().map(|l| printable(l) + "\n").collect()
 }
 
+#[cfg(unix)]
 fn drives(layout: &MasterLayout) -> anyhow::Result<()> {
     let all = Udisks::connect()?.drives()?;
     let usb: Vec<&Drive> = all.iter().filter(|d| d.bus == "usb").collect();
@@ -124,6 +156,7 @@ fn drives(layout: &MasterLayout) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn erase(
     layout: &MasterLayout,
     device: &Path,
@@ -177,12 +210,23 @@ fn erase(
     Ok(())
 }
 
+/// `E:` alone would mean the folder that is open on it.
+fn typed_stick(to: &Path) -> PathBuf {
+    match to.to_str() {
+        Some(text) if cfg!(windows) && text.len() == 2 && text.ends_with(':') => {
+            format!(r"{text}\").into()
+        }
+        _ => to.to_owned(),
+    }
+}
+
 /// Errors with names from a drive or from tracks in them, safe to print.
 fn clean(e: anyhow::Error) -> anyhow::Error {
     let lines: Vec<String> = format!("{e:#}").lines().map(printable).collect();
     anyhow::Error::msg(lines.join("\n"))
 }
 
+#[cfg(unix)]
 fn close(layout: &MasterLayout, device: &Path) -> anyhow::Result<()> {
     let udisks = Udisks::connect()?;
     let all = udisks.drives()?;
@@ -204,7 +248,7 @@ fn close(layout: &MasterLayout, device: &Path) -> anyhow::Result<()> {
 }
 
 fn export(layout: &MasterLayout, playlists: &[String], to: &Path) -> anyhow::Result<()> {
-    let mount = mounts::stick(to)?;
+    let mount = mounts::stick(&typed_stick(to))?;
     let bridge = Bridge::find()?;
     ensure!(
         layout.database().is_file(),
@@ -243,9 +287,14 @@ fn export(layout: &MasterLayout, playlists: &[String], to: &Path) -> anyhow::Res
         );
     }
     println!(
-        "{} playlists with {} tracks are on the stick and checked. Run `dj-organizer eject <device>` \
-         before you unplug it (`dj-organizer drives` shows the device).",
-        report.playlists, report.tracks
+        "{} playlists with {} tracks are on the stick and checked. {}",
+        report.playlists,
+        report.tracks,
+        if cfg!(windows) {
+            "Use \"Safely Remove Hardware\" of Windows before you unplug it."
+        } else {
+            "Run `dj-organizer eject <device>` before you unplug it (`dj-organizer drives` shows the device)."
+        }
     );
     Ok(())
 }

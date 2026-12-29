@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use clap::Subcommand;
-use dj_organizer_core::MasterLayout;
+use dj_organizer_core::{MasterLayout, paths};
 use dj_organizer_dedupe::{
     RunReport, Session, groups,
     plan::{Plan, PlanOptions, Target, plan},
@@ -105,7 +105,7 @@ fn execute(layout: &MasterLayout, command: Command) -> anyhow::Result<()> {
     let mut s = Session::open(layout)?;
     show("Note", &s.recovered);
     match command {
-        Command::Scan { dirs, show_skipped } => run_scan(&mut s, &dirs, show_skipped),
+        Command::Scan { dirs, show_skipped } => run_scan(&mut s, &given(dirs), show_skipped),
         Command::Dups {
             fingerprint,
             html,
@@ -120,7 +120,7 @@ fn execute(layout: &MasterLayout, command: Command) -> anyhow::Result<()> {
             no_playlists,
         } => {
             let opt = PlanOptions {
-                from: dirs
+                from: given(dirs)
                     .iter()
                     .map(|d| d.canonicalize().with_context(|| d.display().to_string()))
                     .collect::<Result<_, _>>()?,
@@ -154,6 +154,11 @@ fn execute(layout: &MasterLayout, command: Command) -> anyhow::Result<()> {
         }
         Command::Purge { run } => purge(&mut s, run),
     }
+}
+
+/// Folders from the command line.
+fn given(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.into_iter().map(paths::given).collect()
 }
 
 fn run_scan(s: &mut Session, dirs: &[PathBuf], show_skipped: bool) -> anyhow::Result<()> {
@@ -242,7 +247,7 @@ fn run_dups(
 fn run_playlists(s: &mut Session, command: Playlists) -> anyhow::Result<()> {
     match command {
         Playlists::Import { dirs } => {
-            let r = playlists::import(&mut s.lib, &s.layout, &dirs)?;
+            let r = playlists::import(&mut s.lib, &s.layout, &given(dirs))?;
             for (name, n) in &r.lists {
                 println!("{n:>5}  {}", printable(name));
             }
@@ -410,6 +415,9 @@ fn size(bytes: i64) -> String {
 /// Both phases of a scan on one line of the terminal each.
 fn scan_progress() -> impl FnMut(Progress) {
     let shown = std::io::stderr().is_terminal();
+    // Older consoles of Windows clear a line only after they are told to understand that.
+    #[cfg(windows)]
+    let shown = shown && anstyle_query::windows::enable_ansi_colors() == Some(true);
     let mut looking = false;
     move |p| {
         if !shown {

@@ -30,8 +30,10 @@ function draw(content, { token, drives }, lists, look) {
 function exportBox(drives, lists, look) {
   const places = drives.flatMap((d) => d.volumes.flatMap((v) => v.mounts.filter((m) => m.stick && m.path).map((m) => ({ ...m, label: v.label }))));
   const box = h('section', { class: 'card' }, h('h2', {}, 'Put playlists on a stick'));
+  // What the program leaves to the system is said there.
+  const elsewhere = drives.some((d) => d.missing);
   if (!places.length) {
-    box.append(h('p', {}, 'No open FAT32 stick. Plug one in and open it in your file manager, or format one below.'));
+    box.append(h('p', {}, `No open FAT32 stick. Plug one in and open it in your file manager${elsewhere ? '' : ', or format one below'}.`));
     return box;
   }
   if (!lists.length) {
@@ -60,7 +62,7 @@ function exportBox(drives, lists, look) {
     const done = await job('Writing the stick', 'export', { playlists: ids, mount: to.value });
     if (!done) return;
     message([
-      `${count(done.playlists, 'playlist')} with ${count(done.tracks, 'track')} are on the stick and checked. Press Eject before you unplug it.`,
+      `${count(done.playlists, 'playlist')} with ${count(done.tracks, 'track')} are on the stick and checked. ${elsewhere ? 'Use "Safely Remove Hardware" of Windows' : 'Press Eject'} before you unplug it.`,
       ...(done.backup ? [`The old databases are in ${done.backup}`] : []),
       ...done.notes.slice(0, 8),
     ].join('\n'), 'note');
@@ -88,8 +90,13 @@ function drive(d, token, look) {
     contents.length
       ? h('table', {}, h('thead', {}, h('tr', {}, ['Device', 'Name', 'Kind', 'Size', 'Used', 'Open at'].map((t) => h('th', {}, t)))), h('tbody', {}, contents))
       : h('p', {}, 'No content found.'),
-    ejectRow(d, token, look),
-    d.refused ? h('p', { class: 'warn' }, `Never formatted: ${d.refused.replace(/^this drive is refused: /, '')}.`) : formatForm(d, token, look));
+    d.missing ? missing('Eject', d.missing.eject) : ejectRow(d, token, look),
+    d.missing ? missing('Format this stick for CDJs', d.missing.format) : d.refused ? h('p', { class: 'warn' }, `Never formatted: ${d.refused.replace(/^this drive is refused: /, '')}.`) : formatForm(d, token, look));
+}
+
+/** A button this system has no use for yet, and what to do instead. */
+function missing(label, instead) {
+  return h('div', { class: 'row' }, h('button', { type: 'button', disabled: true }, label), h('span', { class: 'dim' }, `${instead}.`));
 }
 
 function ejectRow(d, token, look) {

@@ -5,7 +5,7 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use dj_organizer_analysis::{self as analysis, Expected, GridEdit, Range, Track, clean, eval};
 use dj_organizer_core::rusqlite::{Connection, OptionalExtension, params};
-use dj_organizer_core::{CamelotKey, Library, MasterLayout};
+use dj_organizer_core::{CamelotKey, Library, MasterLayout, paths};
 use dj_organizer_setbuild::{Length, Options, Point, Slot, Wish, build_even};
 use dj_organizer_tags::{self as tags, Sources};
 
@@ -259,6 +259,7 @@ fn analyze(
 ) -> anyhow::Result<()> {
     let paths = paths
         .iter()
+        .map(|p| paths::given(p.clone()))
         .map(|p| p.canonicalize().or_else(|_| std::path::absolute(p)))
         .collect::<Result<Vec<_>, _>>()?;
     let (files, unmatched) = analysis::targets(conn, all, &paths)?;

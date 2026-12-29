@@ -45,6 +45,7 @@ use std::{
 use anyhow::{Context, ensure};
 use dj_organizer_core::{
     MasterLayout,
+    paths::{default_home, folder, plain, typed},
     rusqlite::{Connection, OpenFlags},
 };
 use dj_organizer_dedupe::{Session, plan::Plan};
@@ -61,7 +62,8 @@ pub(crate) use jobs::Stop;
 pub use updates::DRAWING;
 pub use usb::{Disks, System};
 
-const DEFAULT_HOME: &str = "/mnt/wd2tb/DJ";
+/// The list of drives, in the place of a path. Only Windows has more than one top.
+const DRIVES: &str = "This PC";
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Progress {
@@ -179,7 +181,7 @@ impl App {
         let home = std::env::var_os("DJ_ORGANIZER_HOME")
             .map(PathBuf::from)
             .or(saved)
-            .unwrap_or_else(|| DEFAULT_HOME.into());
+            .unwrap_or_else(default_home);
         let player = Arc::new(Player::new(speaker));
         let dir = config.parent().unwrap_or(Path::new("")).to_owned();
         Self {
@@ -190,7 +192,7 @@ impl App {
             player,
             files: Arc::default(),
             memory: Mutex::new(Memory {
-                home,
+                home: folder(home),
                 ..Memory::default()
             }),
             jobs: Mutex::default(),
@@ -203,6 +205,13 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
+    pub fn default_config() -> PathBuf {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from);
+        base.unwrap_or_default().join("dj-organizer/desktop.json")
+    }
+
+    #[cfg(unix)]
     pub fn default_config() -> PathBuf {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -399,15 +408,18 @@ impl App {
 
     /// Folder names, and playlist files where they are asked for, for the choosers.
     fn folders(&self, a: FoldersArgs) -> anyhow::Result<Value> {
-        let start = a
-            .path
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.layout().root().to_owned());
-        ensure!(start.is_absolute(), "a folder starts with /");
-        let dir = start
-            .ancestors()
-            .find(|p| p.is_dir())
-            .unwrap_or(Path::new("/"));
+        let start = match a.path {
+            // The page starts at "/" or below it when it knows no better place.
+            Some(p) if cfg!(windows) && (p == DRIVES || p.starts_with('/')) => return drives(),
+            Some(p) => typed(&p),
+            None => self.layout().root().to_owned(),
+        };
+        ensure!(start.is_absolute(), NOT_WHOLE);
+        let found = start.ancestors().find(|p| p.is_dir());
+        if cfg!(windows) && found.is_none() {
+            return drives();
+        }
+        let dir = found.unwrap_or(Path::new("/"));
         let entries: Vec<fs::DirEntry> = fs::read_dir(dir)
             .with_context(|| format!("{} cannot be opened", dir.display()))?
             .filter_map(Result::ok)
@@ -419,9 +431,12 @@ impl App {
                 // A name that is not text cannot come back from the page unchanged.
                 .filter_map(|e| e.file_name().into_string().ok())
                 .filter(|n| !n.starts_with('.') && printable(n) == *n)
+                // The bin and other folders of Windows itself.
+                .filter(|n| !(cfg!(windows) && n.starts_with('$')))
                 .collect();
             names.sort_by_key(|n| n.to_lowercase());
-            let row = |n: &String| json!({"name": n, "path": dir.join(n).to_string_lossy()});
+            let row =
+                |n: &String| json!({"name": n, "path": plain(&dir.join(n).to_string_lossy())});
             names.iter().map(row).collect()
         };
         let folders = named(&|p| p.is_dir());
@@ -431,8 +446,11 @@ impl App {
             Vec::new()
         };
         Ok(json!({
-            "path": dir.to_string_lossy(),
-            "parent": dir.parent().map(|p| p.to_string_lossy()),
+            "path": plain(&dir.to_string_lossy()),
+            "parent": match dir.parent() {
+                None if cfg!(windows) => Some(DRIVES.to_owned()),
+                up => up.map(|p| plain(&p.to_string_lossy())),
+            },
             "folders": folders,
             "lists": lists,
         }))
@@ -442,8 +460,8 @@ impl App {
         self.save_grids(true);
         self.save_cues(true);
         let _job = self.job("Changing the master folder", Stop::No)?;
-        let home = PathBuf::from(&a.path);
-        ensure!(home.is_absolute(), "a folder starts with /");
+        let home = typed(&a.path);
+        ensure!(home.is_absolute(), NOT_WHOLE);
         if !home.exists() {
             if !a.create {
                 return Ok(json!({"missing": true, "path": show_path(&home)}));
@@ -457,7 +475,9 @@ impl App {
             })?;
         }
         ensure!(home.is_dir(), "{} is not a folder", home.display());
-        settings::save(&self.config, "home", serde_json::to_value(&home)?)
+        let home = folder(home);
+        let kept = home.to_str().context("the name is not valid text")?;
+        settings::save(&self.config, "home", plain(kept).into())
             .context("the choice could not be saved")?;
         // The ids on the decks belong to the old library.
         let _quiet = self.quiet();
@@ -471,6 +491,25 @@ impl App {
         drop(memory);
         Ok(json!({"missing": false, "offer_scan": self.worth_scanning()?}))
     }
+}
+
+const NOT_WHOLE: &str = if cfg!(windows) {
+    r"a folder starts with its drive, for example D:\Music"
+} else {
+    "a folder starts with /"
+};
+
+/// The drives, as the folders of a place above them.
+fn drives() -> anyhow::Result<Value> {
+    let folders: Vec<Value> = dj_organizer_usb::mounts::drives()?
+        .iter()
+        .map(|(path, label)| {
+            let path = show_path(path);
+            let name = [path.clone(), printable(label)].join(" ");
+            json!({"name": name.trim_end(), "path": path})
+        })
+        .collect();
+    Ok(json!({"path": DRIVES, "parent": null, "folders": folders, "lists": []}))
 }
 
 #[derive(Deserialize)]

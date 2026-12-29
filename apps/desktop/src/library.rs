@@ -13,6 +13,7 @@ use anyhow::{Context, ensure};
 use dj_organizer_analysis::{self as analysis, AnalysisError, Expected, GridEdit, KeySource};
 use dj_organizer_core::{
     CamelotKey, MasterLayout,
+    paths::typed,
     rusqlite::{self, Connection, OptionalExtension, Transaction, TransactionBehavior, params},
     shown_name,
 };
@@ -345,7 +346,7 @@ impl App {
         let _job = self.scan_job()?;
         let mut lib = self.job_library()?;
         self.memory().plan = None;
-        let dirs: Vec<PathBuf> = a.folders.iter().map(PathBuf::from).collect();
+        let dirs: Vec<PathBuf> = a.folders.iter().map(|f| typed(f)).collect();
         let mut progress = |p: scan::Progress| {
             report(match p {
                 scan::Progress::Looking { current, .. } => Progress {

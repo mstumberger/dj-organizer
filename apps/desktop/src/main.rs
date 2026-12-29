@@ -1,5 +1,8 @@
 //! dj-organizer window. The work and every decision are in the library; this file only connects it to Tauri.
 
+// No console window beside the window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod screen;
 
 use std::sync::Arc;

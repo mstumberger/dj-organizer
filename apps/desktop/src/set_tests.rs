@@ -892,6 +892,7 @@ fn a_playlist_file_is_matched_by_path_then_by_name_and_length() {
         open["by_name"][0]["found"]
             .as_str()
             .unwrap()
+            .replace('\\', "/")
             .ends_with("elsewhere/three.mp3")
     );
     let why: Vec<&str> = open["left"]
@@ -921,7 +922,9 @@ fn a_playlist_file_is_matched_by_path_then_by_name_and_length() {
     // Latin-1: the name on the disk may be in it too, or in UTF-8.
     let old = base.join("OLD.M3U");
     fs::write(&old, b"../music/caf\xe9.mp3\n../music/caf\xe9 two.mp3\n").unwrap();
-    assert_eq!(ids(&f.ok("open_list_file", json!({"path": old}))), [8, 9]);
+    // Windows has only names in Unicode.
+    let found: &[i64] = if cfg!(windows) { &[9] } else { &[8, 9] };
+    assert_eq!(ids(&f.ok("open_list_file", json!({"path": old}))), found);
 
     let none = base.join("none.m3u");
     fs::write(&none, "/x/unknown \u{1b}[31m.mp3\n").unwrap();
