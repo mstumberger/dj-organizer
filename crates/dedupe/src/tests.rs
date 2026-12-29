@@ -521,6 +521,17 @@ fn only_one_process_at_a_time() {
 }
 
 #[test]
+fn a_program_started_meanwhile_does_not_keep_the_lock() {
+    let w = World::new();
+    let s = w.open();
+    // What a program started by another thread has until it runs: the same open file.
+    let inherited = s.lock_file().try_clone().unwrap();
+    drop(s);
+    drop(w.open());
+    drop(inherited);
+}
+
+#[test]
 fn an_occupied_name_is_never_overwritten() {
     let w = World::small();
     let mut s = w.open();

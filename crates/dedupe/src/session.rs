@@ -33,7 +33,17 @@ pub struct Session {
     pub(crate) mover: Mover,
     /// What had to be cleaned up.
     pub recovered: Vec<String>,
-    _lock: File,
+    _lock: Lock,
+}
+
+/// Unlocks when it goes. Closing the file is not enough: a program that another thread starts just then
+/// has the file open too, until it runs.
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -104,6 +114,7 @@ impl Session {
             }
             Err(TryLockError::Error(e)) => return Err(e).context("locking the library"),
         }
+        let lock = Lock(lock);
         let lib = Library::open(&db)?;
         dj_organizer_scan::prepare(lib.conn())?;
         playlists::prepare(lib.conn())?;
@@ -117,6 +128,11 @@ impl Session {
         };
         s.recover()?;
         Ok(s)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_file(&self) -> &File {
+        &self._lock.0
     }
 
     fn part(&self, run: i64, m: &Move, target: &Path) -> PathBuf {
