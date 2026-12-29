@@ -1,0 +1,126 @@
+/* The mixer at the bottom. Three sizes: small windows, normal ones, and big screens. */
+#decks { --knob: 27px; --wave: 24px; --detail: 52px; --gap: 0.2rem; --high: #f4f4f4; position: relative; }
+.decks-head { padding: 0.15rem 0.6rem; min-height: 2rem; gap: 0.35rem; }
+.decks-head button { padding: 0.05rem 0.5rem; }
+.decks-body { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 0.6rem; padding: 0 0.6rem 0.4rem; }
+.deck fieldset { display: block; border: 0; margin: 0; padding: 0; min-width: 0; max-height: none; overflow: visible; }
+.rows { display: flex; flex-direction: column; gap: var(--gap); }
+.deck .line { min-height: 1.4rem; }
+#decks .deck.rows { display: flex; }
+.deck .badge[data-midi] { cursor: context-menu; }
+.deck .buttons { margin: 0; gap: 0.2rem; }
+.deck .buttons button { padding: 0.05rem 0.2rem; font-size: 13px; }
+.deck .facts { flex: 0 1 auto; overflow: hidden; }
+.deck .control.fader { flex: 1; }
+#decks button:disabled { pointer-events: none; }
+#decks button[aria-pressed=true]:not(.c-name) { background: #3a3020; border-color: var(--accent); color: var(--accent); }
+
+.wave { height: var(--wave); }
+.detail { position: relative; height: var(--detail); background: var(--bg); }
+.detail canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.zoom { position: absolute; right: 3px; bottom: 3px; display: flex; gap: 3px; }
+.zoom button { padding: 0 0.4rem; font-size: 12px; line-height: 1.35; background: rgb(32 36 44 / 0.85); }
+
+.control { display: inline-grid; min-width: 0; font-size: 11px; line-height: 1.15; color: var(--dim); touch-action: none; -webkit-user-select: none; user-select: none; }
+.control .c-text { color: var(--text); }
+.control .c-name { font: inherit; color: inherit; text-align: left; background: none; border: 0; border-radius: 2px; padding: 0; }
+button.c-name:hover:not(:disabled) { color: var(--accent); }
+.c-name[aria-pressed=true] { color: #14120c; background: var(--danger); }
+.c-turn { display: block; cursor: ns-resize; border-radius: 4px; }
+.knob { grid-template: 'turn turn' auto 'name text' auto / auto auto; justify-content: center; column-gap: 0.25rem; width: calc(var(--knob) + 32px); }
+.knob .c-turn { grid-area: turn; justify-self: center; width: var(--knob); height: var(--knob); }
+.knob .c-name { grid-area: name; }
+.knob .c-text { grid-area: text; }
+.knob svg { display: block; width: 100%; height: 100%; }
+.k-track, .k-value, .k-hand, .k-tick { fill: none; stroke-linecap: round; }
+.k-track { stroke: #3b4351; stroke-width: 4; }
+.k-value { stroke: var(--accent); stroke-width: 4; }
+.k-body { fill: var(--raised); stroke: #5b6476; stroke-width: 1; }
+.k-hand { stroke: #fff; stroke-width: 3; }
+.k-tick { stroke: var(--dim); stroke-width: 2; }
+.fader { grid-template-columns: auto minmax(3rem, 1fr) auto; align-items: center; gap: 0.4rem; }
+.fader .c-turn { cursor: ew-resize; padding: 5px 5px; }
+.fader .c-text { min-width: 3.2rem; text-align: right; }
+.f-line { position: relative; display: block; height: 5px; border-radius: 3px; background: #3b4351; }
+.f-line i { position: absolute; }
+.f-value { top: 0; bottom: 0; background: var(--accent); }
+.f-tick { top: -4px; bottom: -4px; width: 1px; background: var(--dim); }
+.f-hand { top: -5px; width: 9px; height: 15px; margin-left: -4.5px; border-radius: 2px; background: #e8eaef; border: 1px solid #14120c; }
+fieldset:disabled .control { opacity: 0.45; }
+fieldset:disabled .c-turn { cursor: default; }
+
+.middle { justify-content: space-between; gap: 0.2rem; }
+.strips { display: flex; align-items: center; justify-content: center; gap: 0.5rem; }
+.strip { display: flex; flex-wrap: nowrap; gap: 0.2rem; border: 0; margin: 0; padding: 0; min-width: 0; max-height: none; overflow: visible; }
+.strips .strip:last-child { flex-direction: row-reverse; }
+.knobs { display: flex; flex-direction: column; align-items: center; gap: 0.12rem; }
+.knobs .badge { padding: 0 0.4rem; font-size: 11px; line-height: 1.2; }
+.level { position: relative; width: 4px; height: auto; border-radius: 3px; }
+.level span { height: 100%; transform: scaleY(0); transform-origin: bottom; }
+.strips > .knob { grid-template: 'name' auto 'turn' auto 'text' auto / auto; justify-items: center; width: calc(var(--knob) + 20px); }
+.cross { border: 0; margin: 0; padding: 0; }
+.cross .control { display: grid; grid-template: 'name text' auto 'turn turn' auto / 1fr auto; gap: 0; }
+.cross .c-turn { grid-area: turn; }
+
+.gridrow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.5rem; padding: 0.25rem; border: 1px solid var(--line); border-radius: 4px; }
+.gridrow button { padding: 0 0.3rem; font-size: 12px; }
+.gridrow .set { display: inline-flex; align-items: center; gap: 0.15rem; list-style: none; padding: 0; margin: 0; }
+.gridrow .set > i { font-style: normal; font-size: 11px; color: var(--dim); }
+.gridrow .control { width: 6.5rem; }
+.gridrow .control .c-name { display: none; }
+.gridrow .control { grid-template-columns: minmax(3rem, 1fr) auto; }
+.saved { font-size: 12px; color: var(--accent); }
+.fold[aria-expanded=true] { border-color: var(--accent); }
+
+.bound { box-shadow: inset 0 -2px 0 #6fce8a; }
+.learning { outline: 2px dashed var(--accent); outline-offset: 2px; animation: wait 1s steps(2) infinite; }
+@keyframes wait { 50% { outline-color: transparent; } }
+@media (prefers-reduced-motion: reduce) { .learning { animation: none; } }
+.learn { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.6rem; padding: 0.25rem 0.8rem; background: #3a3020; border-top: 1px solid var(--accent); }
+
+.panel { position: fixed; z-index: 2; width: min(30rem, 94vw); max-height: 88vh; overflow: auto; padding: 0.6rem 0.9rem 0.8rem; background: var(--panel); border: 1px solid #5b6476; border-radius: 6px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.5); font-size: 14px; }
+.panel-head { display: flex; justify-content: space-between; align-items: center; }
+.panel-head h2 { margin: 0; }
+.panel .control { display: grid; grid-template-columns: 8.5rem 1fr auto; font-size: 14px; margin: 0.5rem 0; }
+.panel .control .c-text { min-width: 3.5rem; }
+.looks { display: grid; gap: 0.3rem; margin-top: 0.4rem; }
+.curve { display: block; width: 100%; background: var(--bg); border-radius: 4px; margin-top: 0.4rem; }
+.curve path { fill: none; stroke-width: 2.5; }
+.curve .out { stroke: #7fb2ff; }
+.curve .in { stroke: var(--accent); }
+.curve .rest { fill: #20242c; }
+.curve .swap { stroke: var(--dim); stroke-width: 1; stroke-dasharray: 4 3; }
+.curve text { fill: var(--dim); font-size: 11px; stroke: none; }
+.curve text.out { fill: #7fb2ff; }
+.curve text.in { fill: var(--accent); }
+.ports, .bindings { list-style: none; margin: 0.4rem 0; padding: 0; }
+.ports li { display: flex; align-items: center; gap: 0.5rem; }
+.ports i { width: 0.6rem; height: 0.6rem; border-radius: 50%; background: var(--line); }
+.ports i.on { background: #6fce8a; }
+.bindings li { display: grid; grid-template-columns: 1fr auto; gap: 0.1rem 0.5rem; align-items: center; padding: 0.3rem 0; border-bottom: 1px solid var(--line); }
+.bindings li > .dim { grid-column: 1 / -1; grid-row: 2; font-size: 12px; }
+.bindings li > select { grid-row: 3; }
+.midi h3 { margin-top: 0.6rem; }
+
+@media (min-width: 1200px) and (min-height: 760px) {
+  #decks { --knob: 36px; --wave: 30px; --detail: 74px; --gap: 0.3rem; }
+  .control { font-size: 12px; }
+  .strips { gap: 0.7rem; }
+  .deck .buttons button { padding: 0.12rem 0.4rem; }
+}
+@media (min-width: 1700px) and (min-height: 1000px) {
+  #decks { --knob: 58px; --wave: 48px; --detail: 170px; --gap: 0.5rem; font-size: 16px; }
+  .control { font-size: 14px; }
+  .knob { width: calc(var(--knob) + 40px); }
+  .strips { gap: 1.4rem; }
+  .strip { gap: 0.6rem; }
+  .level { width: 10px; }
+  .deck .buttons button { padding: 0.3rem 0.6rem; font-size: 15px; }
+  .gridrow button { padding: 0.15rem 0.5rem; font-size: 14px; }
+  .decks-body { gap: 1.2rem; }
+}
+@media (max-width: 1199px) {
+  /* The track's own tempo is in the library too. */
+  .deck .own, .deck .tempo .c-name { display: none; }
+  .deck .tempo { grid-template-columns: minmax(3rem, 1fr) auto; }
+}

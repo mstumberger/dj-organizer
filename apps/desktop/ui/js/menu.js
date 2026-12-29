@@ -4,8 +4,8 @@ import { h } from './dom.js';
 
 let close = null;
 
-/** `items` are [label, action] pairs. */
-export function openMenu(label, items, { x, y }, back) {
+/** `items` are [label, action] pairs. `up`: above the point, where no tooltip covers it. */
+export function openMenu(label, items, { x, y, up = false }, back) {
   close?.();
   const buttons = items.map(([text, action]) => h('button', {
     type: 'button',
@@ -40,7 +40,7 @@ export function openMenu(label, items, { x, y }, back) {
   document.addEventListener('pointerdown', outside, true);
   document.body.append(menu);
   menu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - menu.offsetWidth - 4))}px`;
-  menu.style.top = `${Math.max(0, Math.min(y, window.innerHeight - menu.offsetHeight - 4))}px`;
+  menu.style.top = `${Math.max(0, Math.min(up ? y - menu.offsetHeight : y, window.innerHeight - menu.offsetHeight - 4))}px`;
   close = () => shut(false);
   buttons[0].focus();
 }
