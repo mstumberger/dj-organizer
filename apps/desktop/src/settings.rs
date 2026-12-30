@@ -51,6 +51,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use dj_organizer_core::paths::{folder, plain};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -133,6 +134,8 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
+        // Windows may give the temporary folder with a short name (RUNNER~1); the whole one is kept.
+        let home = plain(folder(home).to_str().unwrap());
         assert_eq!(
             file(&app),
             json!({"home": home, "full_screen": true, "later": 3})
