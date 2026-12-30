@@ -48,12 +48,14 @@ fn names_in(dir: &Path) -> Vec<Vec<u8>> {
 
 type Manifest = BTreeMap<PathBuf, [u8; 32]>;
 
+/// Everything but the library's own folder: Windows lets nobody read its lock file while it is open.
 fn tree(root: &Path) -> Manifest {
     if !root.exists() {
         return Manifest::new();
     }
     walkdir::WalkDir::new(root)
         .into_iter()
+        .filter_entry(|e| e.file_name() != ".dj-organizer")
         .map(Result::unwrap)
         .filter(|e| e.file_type().is_file())
         .map(|e| (e.path().to_owned(), hash_file(e.path()).unwrap()))
@@ -88,10 +90,7 @@ impl World {
     /// Everything on disk except the database and the lists.
     fn music(&self) -> Manifest {
         let mut m = tree(self.dir.path().canonicalize().unwrap().as_path());
-        m.retain(|p, _| {
-            !p.starts_with(self.layout.root().join(".dj-organizer"))
-                && !p.starts_with(self.layout.playlists())
-        });
+        m.retain(|p, _| !p.starts_with(self.layout.playlists()));
         m
     }
     fn open(&self) -> Session {

@@ -133,7 +133,7 @@ jobs:
         env:
           DJ_ORGANIZER_CDJ: ${{ github.workspace }}\bridge\target\x86_64-pc-windows-msvc\release\dj-organizer-cdj.exe
           DJ_ORGANIZER_TEST_DRIVE: S:\
-        run: cargo test --locked --workspace -- --include-ignored
+        run: cargo test --locked --workspace --no-fail-fast -- --include-ignored
       - name: Release build
         run: cargo build --locked --release -p dj-organizer -p dj-organizer-desktop
       - name: Installer
