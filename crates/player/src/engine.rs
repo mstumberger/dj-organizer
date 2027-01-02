@@ -21,6 +21,8 @@ use crate::{
     voice::{Head, Stretch, Voice},
 };
 
+/// Seconds in which a track a mix takes over goes back to its original tempo.
+pub(crate) const HOME_SECONDS: f64 = 6.0;
 /// Gains, tempo and the mix are looked at once per block.
 const BLOCK: usize = 32;
 /// One command gives back at most this many tracks.
@@ -96,8 +98,15 @@ pub enum Command {
     Eq(usize, usize, f32),
     /// 0 is deck A, 1 is deck B.
     Crossfade(f32),
+    /// The share of its way in which the crossfader leaves a deck at full level: 0 keeps the power the
+    /// same all along, 0.5 has both decks full in the middle, close to 1 is a cut.
+    Curve(f32),
     Master(f32),
     Mix(Program),
+    /// The same, going out of the track that is on this deck, from where it is.
+    MixFrom(usize, Program),
+    /// Ends the mix and nothing else: what plays goes on, all as it is now.
+    MixLeave,
     /// No transition comes after the ones already sent.
     MixEnd,
     Stop,
@@ -383,6 +392,7 @@ pub struct Engine {
     rate: f64,
     decks: [Deck; 2],
     crossfader: f32,
+    curve: f32,
     /// After a preview: to the middle as soon as nothing sounds.
     recenter: bool,
     master: Slew,
@@ -408,6 +418,7 @@ pub fn engine(rate: u32) -> (Engine, Producer<Command>, Consumer<Loaded>, Arc<Sh
         rate,
         decks: [Deck::new(1.0, rate), Deck::new(1.0, rate)],
         crossfader: 0.5,
+        curve: 0.0,
         recenter: false,
         master: Slew::new(0.8),
         limiter: Limiter::new(rate),
@@ -765,6 +776,12 @@ impl Engine {
                 }
             }
             Command::Crossfade(x) => self.crossfade(level(x, 1.0)),
+            Command::Curve(c) => {
+                self.curve = level(c, 0.95);
+                let recenter = self.recenter;
+                self.crossfade(self.crossfader);
+                self.recenter = recenter;
+            }
             Command::Master(g) => self.master.target = level(g, 1.0),
             Command::Mix(p) => {
                 let now = self.mix.as_ref().map(|m| m.serial);
@@ -773,23 +790,27 @@ impl Engine {
                     self.release(Some(p.incoming));
                     return;
                 }
-                if let Some(old) = self.next.take() {
-                    self.release(old.outgoing);
-                    self.release(Some(old.incoming));
-                }
+                self.drop_next();
                 self.mix_ends = false;
                 if p.outgoing.is_some() {
-                    self.start_mix(p);
+                    self.start_mix(p, None);
                 } else {
                     self.next = Some(p);
                 }
             }
+            Command::MixFrom(d, p) => {
+                self.drop_next();
+                self.mix_ends = false;
+                self.start_mix(p, Some(d));
+            }
+            Command::MixLeave => {
+                self.drop_next();
+                self.mix = None;
+                self.decks.iter_mut().for_each(|d| d.glide = 0.0);
+            }
             Command::MixEnd => self.mix_ends = true,
             Command::Stop => {
-                if let Some(old) = self.next.take() {
-                    self.release(old.outgoing);
-                    self.release(Some(old.incoming));
-                }
+                self.drop_next();
                 if self.mix.take().is_some() {
                     self.end_mix();
                     self.decks.iter_mut().for_each(|d| d.glide = 0.0);
@@ -797,6 +818,13 @@ impl Engine {
                 self.pause(0);
                 self.pause(1);
             }
+        }
+    }
+
+    fn drop_next(&mut self) {
+        if let Some(old) = self.next.take() {
+            self.release(old.outgoing);
+            self.release(Some(old.incoming));
         }
     }
 
@@ -1028,10 +1056,19 @@ impl Engine {
     fn crossfade(&mut self, x: f32) {
         self.crossfader = x;
         self.recenter = false;
-        let a = x * std::f32::consts::FRAC_PI_2;
-        // Exactly 0 at the ends.
-        self.decks[0].side.target = if x >= 1.0 { 0.0 } else { a.cos() };
-        self.decks[1].side.target = if x <= 0.0 { 0.0 } else { a.sin() };
+        // `away`: how far the crossfader is from the side of the deck. Exactly 0 at the other end.
+        let side = |away: f32| {
+            let down = ((away - self.curve) / (1.0 - self.curve)).max(0.0);
+            if away >= 1.0 {
+                0.0
+            } else {
+                (down * std::f32::consts::FRAC_PI_2).cos()
+            }
+        };
+        let sides = [side(x), side(1.0 - x)];
+        for (deck, to) in self.decks.iter_mut().zip(sides) {
+            deck.side.target = to;
+        }
     }
 
     /// Where a preview left the crossfader one deck cannot be heard. It moves when that changes no sound.
@@ -1078,11 +1115,13 @@ impl Engine {
         }
     }
 
-    fn start_mix(&mut self, p: Program) {
+    /// `on`: the deck that goes out, when no mix is running and its track just plays on.
+    fn start_mix(&mut self, p: Program, on: Option<usize>) {
         let t = p.transition;
         let fresh = p.outgoing.is_some();
-        let out = match (&self.mix, &p.outgoing) {
-            (Some(m), None) => 1 - m.out,
+        let out = match (on, &self.mix, &p.outgoing) {
+            (Some(d), ..) => d,
+            (_, Some(m), None) => 1 - m.out,
             _ => 0,
         };
         if let Some(l) = p.outgoing {
@@ -1111,6 +1150,14 @@ impl Engine {
         self.crossfade(out as f32);
         if t.start.is_some() || fresh {
             self.play(out);
+        }
+        if on.is_some() {
+            // The transition is planned at the original tempo.
+            let deck = &mut self.decks[out];
+            deck.glide = (1.0 - deck.tempo) / (HOME_SECONDS * self.rate);
+            if !deck.playing {
+                self.play(out);
+            }
         }
         self.mix = Some(Mix {
             serial: p.serial,
@@ -1194,7 +1241,7 @@ impl Engine {
                 if m.frames <= 0.0 {
                     if let Some(next) = self.next.take() {
                         self.mix = Some(m);
-                        self.start_mix(next);
+                        self.start_mix(next, None);
                         return;
                     }
                     // Until the next one is loaded the track just plays on.

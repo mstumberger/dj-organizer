@@ -1,6 +1,7 @@
 //! Finds audio files and records them in the library. Never writes to a music file.
 
 pub mod audio;
+pub mod copies;
 pub mod files;
 mod fingerprint;
 pub mod pipeline;

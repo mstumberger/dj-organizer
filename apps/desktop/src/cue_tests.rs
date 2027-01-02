@@ -148,6 +148,44 @@ fn changed_cues_are_saved_and_kept_by_the_next_analysis() {
 }
 
 #[test]
+fn an_unanalysed_track_on_a_deck_gets_grid_and_cues_without_a_new_load() {
+    let f = Fixture::new();
+    let sound = arrange::track("16p 48kbh 8p 16kbh 8p", 150.0, 0.0, 0.9, RATE);
+    let sound: Vec<f64> = sound.into_iter().map(f64::from).collect();
+    write_wav(&f.path("music/a.wav"), &sound);
+    f.ok("scan", json!({"folders": [f.path("music")]}));
+    let id = f.ok("track_ids", json!({}))[0].clone();
+    f.ok("deck_load", json!({"deck": 0, "id": id}));
+    let serial = f.app.player.decks()[0].serial;
+    assert_eq!(f.app.player.decks()[0].grid, None);
+    assert!(pads(&f).is_empty());
+    deck(&f, "play", Value::Null);
+    let before = until(&f, "it plays", |v| {
+        v["decks"][0]["seconds"].as_f64() > Some(0.5)
+    });
+    let cues = before["decks"][0]["cues"].as_u64();
+
+    f.ok("analyze", json!({"ids": [id]}));
+    let after = until(&f, "the new grid", |v| !v["decks"][0]["bpm"].is_null());
+    let view = &after["decks"][0];
+    assert!(
+        (view["bpm"].as_f64().unwrap() - 150.0).abs() < 0.5,
+        "{view}"
+    );
+    let now = f.app.player.decks()[0].clone();
+    assert_eq!((now.serial, now.playing), (serial, true));
+    assert!(view["seconds"].as_f64() >= before["decks"][0]["seconds"].as_f64());
+    assert!(view["cues"].as_u64() > cues, "{view}");
+    assert!(!pads(&f).is_empty());
+    let info = f.ok("deck_info", json!({"deck": 0}));
+    assert!(
+        info["track"]["bpm"].is_number() && info["track"]["key"].is_string(),
+        "{info}"
+    );
+    deck(&f, "loop", json!(4));
+}
+
+#[test]
 fn automatic_cues_go_with_the_grid_and_the_users_stay() {
     let f = Fixture::new();
     let ids = library(&f);

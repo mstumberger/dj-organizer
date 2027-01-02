@@ -1,8 +1,13 @@
-//! What may run at the same time. Scanning, analysing and correcting a track only add to the library
-//! and run side by side; everything that moves files or writes a stick runs alone. The master folder
-//! stays locked for as long as anything writes into the library.
+//! What may run at the same time. Scanning, analysing and correcting a track only add to the library,
+//! and copying tracks out only reads it; these run side by side. Everything that moves files or writes
+//! a stick runs alone. The master folder stays locked for as long as anything writes into the library.
 
-use std::{collections::VecDeque, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::atomic::Ordering,
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::bail;
 use dj_organizer_core::Library;
@@ -29,6 +34,8 @@ pub(crate) enum Kind {
     Analysis,
     /// A correction by hand.
     Edit,
+    /// Tracks copied into a folder for another program.
+    Copy,
 }
 
 struct Running {
@@ -134,8 +141,29 @@ impl App {
         self.join(&mut jobs, Kind::Scan, "Scanning", Stop::Cancel)
     }
 
+    /// One copy at a time, beside a scan and an analysis. The window stays open: half a folder
+    /// would be left behind otherwise.
+    pub(crate) fn copy_job(&self) -> anyhow::Result<Job<'_>> {
+        let mut jobs = locked(&self.jobs);
+        if let Some(running) = jobs.has(Kind::Copy) {
+            busy(running)?;
+        }
+        self.stop_copy.store(false, Ordering::SeqCst);
+        self.join(&mut jobs, Kind::Copy, "Copying files", Stop::KeepWindow)
+    }
+
     pub(crate) fn edit_job(&self) -> anyhow::Result<Job<'_>> {
         self.join(&mut locked(&self.jobs), Kind::Edit, "Saving", Stop::No)
+    }
+
+    /// The analysis writes all the time: what the user saves goes first, or it could wait in vain.
+    pub(crate) fn let_edits_first(&self) {
+        let start = Instant::now();
+        while locked(&self.jobs).has(Kind::Edit).is_some()
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Starts an analysis, or puts the request in the queue of the running one and gives how many
@@ -179,10 +207,10 @@ impl App {
         Ok(lib)
     }
 
-    /// `what`: "scan", "analyze", or nothing for all.
+    /// `what`: "scan", "analyze", "files", or nothing for all.
     pub(crate) fn cancel_job(&self, what: Option<&str>) -> Value {
         let mut jobs = locked(&self.jobs);
-        if what != Some("analyze")
+        if matches!(what, None | Some("scan"))
             && jobs
                 .running
                 .iter()
@@ -190,7 +218,10 @@ impl App {
         {
             self.cancel.store(true, Ordering::SeqCst);
         }
-        if what != Some("scan") {
+        if matches!(what, None | Some("files")) {
+            self.stop_copy.store(true, Ordering::SeqCst);
+        }
+        if matches!(what, None | Some("analyze")) {
             self.stop_analysis.store(true, Ordering::SeqCst);
             jobs.waiting.clear();
         }

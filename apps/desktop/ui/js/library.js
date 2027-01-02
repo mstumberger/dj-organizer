@@ -1,5 +1,7 @@
 import { app, ask, chooseFolder, chooseHome, isRunning, job, message, trackName } from './app.js';
-import { analyseDialog } from './analyse.js';
+import { analyse, analyseDialog, listener } from './analyse.js';
+import { addToPlaylist } from './playlists.js';
+import { notInSet, openAround, pickedAround, useInSet } from './sets.js';
 import { openMenu } from './menu.js';
 import { tagDialog } from './tags.js';
 import { count, empty, h, keyChip, keySource, minutes, waveform } from './dom.js';
@@ -10,7 +12,7 @@ const PAGE = 200;
 const KEYS = Array.from({ length: 12 }, (_, i) => [`${i + 1}A`, `${i + 1}B`]).flat();
 
 // Kept when the user goes to another screen and back.
-const view = { search: '', review: '', sort: 'artist', descending: false, scroll: 0, folders: [] };
+const view = { search: '', review: '', style: '', once: localStorage.getItem('library-once') === 'yes', sort: 'artist', descending: false, scroll: 0, folders: [] };
 
 // The Library screen that is open, told what running jobs find.
 let live = null;
@@ -39,21 +41,8 @@ async function scanFolders(folders) {
   if (choices?.new) await analyse(await analyseDialog());
 }
 
-async function analyse(request) {
-  if (!request) return;
-  const done = await job('Analysing', 'analyze', request, {
-    cancel: true,
-    kind: 'analyze',
-    progress: (p) => {
-      if (p.row) open()?.row(p.row);
-    },
-  });
-  // A queued request is part of the running job and ends with it.
-  if (!done || done.queued) return;
-  await open()?.ended();
-  const why = done.failed.slice(0, 8).map((f) => `${f.file}: ${f.why}`);
-  message([`${done.done} of ${done.total} analysed, ${done.failed.length} failed.${done.cancelled ? ' Stopped.' : ''}`, ...why].join('\n'), 'note');
-}
+listener.row = (row) => open()?.row(row);
+listener.ended = () => open()?.ended();
 
 // The master folder was just chosen.
 app.scanFolder = async (path) => {
@@ -98,10 +87,31 @@ export async function library(box) {
     disabled: !app.state.tracks,
     onclick: async () => analyse(await analyseDialog()),
   }, 'Analyse new tracks');
+  const atOnce = h('input', {
+    type: 'number',
+    min: '1',
+    max: String(app.state.most_at_once),
+    value: app.state.at_once,
+    title: `Fewer keep the computer free for other work, more are done sooner. From 1 to ${app.state.most_at_once}; also while an analysis runs.`,
+    onchange: async () => {
+      const n = Math.round(Number(atOnce.value));
+      if (n >= 1) app.state.at_once = (await ask('analyse_at_once', { tracks: n })) ?? app.state.at_once;
+      atOnce.value = app.state.at_once;
+    },
+  });
+  const build = h('button', { type: 'button', class: 'primary', onclick: () => openAround() });
+  const drawPicked = () => {
+    const n = pickedAround();
+    build.hidden = !n;
+    build.textContent = `Build a set around ${count(n, 'track')}`;
+  };
+  drawPicked();
   const toolbar = h('div', { class: 'row toolbar' },
     h('button', { type: 'button', class: 'scans', onclick: addFolder }, 'Add folder'),
     again,
     analyseNew,
+    h('label', { class: 'check' }, 'Tracks at once', atOnce),
+    build,
     h('span', { class: 'hint' }, 'Scanning and analysing never change a music file.'));
   drawFolders();
   box.append(h('h1', {}, 'Library'), toolbar, folders);
@@ -127,7 +137,7 @@ export async function library(box) {
     return;
   }
 
-  const shown = table(box);
+  const shown = table(box, drawPicked);
   const freshen = async (ended) => {
     await app.refresh();
     analyseNew.disabled = !app.state.tracks;
@@ -136,7 +146,7 @@ export async function library(box) {
   live = { box, found: () => throttled(() => freshen(false)), row: shown.row, ended: () => freshen(true) };
 }
 
-function table(box) {
+function table(box, drawPicked) {
   let pages = new Map();
   let total = 0;
   let generation = 0;
@@ -157,6 +167,22 @@ function table(box) {
     [['key', 'Key to check'], ['grid', 'Beatgrid to check'], ['bpm', 'BPM to check']]
       .map(([value, label]) => h('option', { value }, label)));
   review.value = view.review;
+  const style = h('select', { title: 'Energy ranks the tracks of the chosen style from 1 to 10. Without a choice every track is ranked in its own style.' });
+  const once = h('input', { type: 'checkbox', checked: view.once, onchange: async () => {
+    view.once = once.checked;
+    localStorage.setItem('library-once', view.once ? 'yes' : 'no');
+    reload();
+    if (!view.once) return;
+    // The first time every file that may be a copy is looked into; what is known is hidden at once.
+    await job('Looking for copies', 'find_copies', {}, { cancel: true, kind: 'scan' });
+    if (view.once && box.isConnected) reload();
+  } });
+  const drawStyles = async () => {
+    const all = await ask('styles') ?? [];
+    if (!all.some((s) => s.id === view.style)) view.style = '';
+    style.replaceChildren(h('option', { value: '' }, 'All styles'), ...all.map((s) => h('option', { value: s.id }, `${s.name} (${s.tracks.toLocaleString('en')})`)));
+    style.value = view.style;
+  };
   const found = h('span', { class: 'dim', role: 'status' });
   const columns = [
     ['review', 'Check'], ['artist', 'Artist'], ['title', 'Title'], [null, 'Waveform'], ['bpm', 'BPM'],
@@ -184,7 +210,7 @@ function table(box) {
     }, label, view.sort === by ? (view.descending ? ' ▼' : ' ▲') : '') : label)));
 
   const rowAt = (i) => pages.get(Math.floor(i / PAGE))?.[i % PAGE];
-  const request = () => ({ search: view.search, review: view.review, sort: view.sort, descending: view.descending });
+  const request = () => ({ search: view.search, review: view.review, style: view.style, once: view.once, sort: view.sort, descending: view.descending });
   const fetchPage = (page) => ask('tracks', { ...request(), offset: page * PAGE, limit: PAGE });
 
   function sizes() {
@@ -270,7 +296,7 @@ function table(box) {
 
   function energy(value) {
     if (value === null) return '-';
-    const bar = h('span', { class: 'energy', title: `Energy ${value} of 10` }, h('span', {}));
+    const bar = h('span', { class: 'energy', title: `Energy ${value} of 10 among tracks of ${view.style ? 'the chosen style' : 'its style'}` }, h('span', {}));
     bar.firstChild.style.width = `${value * 10}%`;
     return h('span', { class: 'row tight' }, bar, String(value));
   }
@@ -314,10 +340,23 @@ function table(box) {
     const ids = [...picked];
     const what = ids.length > 1 ? ` (${ids.length} tracks)` : '';
     const change = async (changes) => fresh(await ask('edit_track', { id: row.id, ...changes }));
+    /** In the order of the table, not of the clicks. */
+    const inOrder = async () => {
+      if (ids.length < 2) return ids;
+      const place = new Map((await ask('track_ids', request()) ?? []).map((id, at) => [id, at]));
+      return ids.toSorted((a, b) => place.get(a) - place.get(b));
+    };
+    const useInSetBuilder = async () => {
+      const n = useInSet(await notInSet(await inOrder()));
+      drawPicked();
+      message(`${count(n, 'track')} ${n === 1 ? 'is' : 'are'} picked for the set builder.`, 'note');
+    };
     openMenu(`Actions for ${trackName(row)}`, [
       [`Analyse now${what}`, () => analyse({ ids })],
       [`Analyse with a BPM range...${what}`, async () => analyse(await analyseDialog(ids))],
       [`Tags...${what}`, () => tagDialog(ids, trackName(row))],
+      [`Add to playlist...${what}`, async () => addToPlaylist(await inOrder())],
+      [`Use in set builder${what}`, useInSetBuilder],
       ['Load on deck A', () => loadDeck(0, row)],
       ['Load on deck B', () => loadDeck(1, row)],
       ['Halve BPM', () => change({ half: true })],
@@ -364,7 +403,7 @@ function table(box) {
     editor.replaceChildren(...[
       h('h2', {}, trackName(row)),
       h('p', { class: 'path dim' }, `${row.folder}/${row.file}`),
-      picked.size > 1 ? h('p', { class: 'dim' }, `${picked.size} tracks selected. Right click or Shift+F10 analyses them all.`) : null,
+      picked.size > 1 ? h('p', { class: 'dim' }, `${picked.size} tracks selected. Right click or Shift+F10 analyses them all, adds them to a playlist or uses them in the set builder.`) : null,
       row.review ? h('p', { class: 'warn' }, `Please check. ${row.review}`) : null,
       h('form', { onsubmit: save, oninput: () => (dirty = true) },
         h('label', { class: 'field' }, 'BPM', bpm),
@@ -423,6 +462,10 @@ function table(box) {
     view.review = review.value;
     reload();
   });
+  style.addEventListener('change', () => {
+    view.style = style.value;
+    reload();
+  });
   scroller.addEventListener('scroll', () => {
     view.scroll = scroller.scrollTop;
     draw();
@@ -467,6 +510,8 @@ function table(box) {
   box.append(
     h('div', { class: 'row toolbar' },
       h('label', { class: 'grow' }, h('span', { class: 'sr' }, 'Search tracks'), search),
+      h('label', { class: 'check', title: 'Shows one row for all files of a track: exactly the same audio, or the same artist, title and length. No file is changed.' }, once, 'Hide duplicates'),
+      h('label', { class: 'check' }, 'Style', style),
       h('label', { class: 'check' }, 'Show', review),
       found),
     h('div', { class: 'split' }, grid, editor));
@@ -474,7 +519,7 @@ function table(box) {
   sizes();
   edit(null);
   const back = view.scroll;
-  load(0).then(() => {
+  drawStyles().then(() => load(0)).then(() => {
     scroller.scrollTop = back;
     draw();
   });

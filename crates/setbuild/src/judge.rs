@@ -82,6 +82,7 @@ fn as_given(opts: &Options, ids: &[i64]) -> Options {
         first: None,
         last: None,
         locks: ids.iter().enumerate().map(|(i, id)| (i + 1, *id)).collect(),
+        around: Vec::new(),
         ..opts.clone()
     }
 }

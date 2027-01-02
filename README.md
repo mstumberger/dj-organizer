@@ -70,21 +70,41 @@ The master folder is `--home`, or `DJ_ORGANIZER_HOME`, or `/mnt/wd2tb/DJ`, on Wi
 | Tag the music | `dj-organizer tags suggest`, then `dj-organizer tags accept <tag>` | no |
 | Build a set | `dj-organizer build-set --minutes 60 --name Friday` | no |
 | Copy to a stick | `dj-organizer export Friday --to <mount>` | writes to the stick |
+| Copy as plain files | `dj-organizer files Friday --to <folder> [--rekordbox]` | no |
 | Unplug a stick safely | `dj-organizer eject /dev/sdx` | no |
 
 In the window the order is: Add folder, which scans it at once (Scan again repeats it); tracks appear while it runs; then the analysis dialog opens,
-where you choose the tracks and the expected BPM. Every track shows its results as soon as it is done. A right click on a track, the menu key,
-Shift+F10 or its `...` button analyses it (or all selected tracks) again, or gives them tags. An analysis asked for while one runs waits for it, and a scan can run beside it.
+where you choose the tracks and the expected BPM. Every track shows its results as soon as it is done. "Tracks at once" says how much of the computer an analysis takes, also while it runs. A right click on a track, the menu key,
+Shift+F10 or its `...` button analyses it (or all selected tracks) again, or gives them tags.
+The same menu adds them to an existing or new playlist, or picks them for the set builder. In Playlists, Remove takes a track out of that list only. An analysis asked for while one runs waits for it, and a scan can run beside it.
 Tags and sets are saved beside both. Moving files, playlists and sticks wait until both have ended.
 
 The expected BPM decides where half and double readings go. A range narrower than an octave is searched as the octave around its middle, and a tempo
 outside it is kept and marked to check.
+
+An exact copy of an analysed track takes over its result, with what you corrected; a track you analyse yourself is always read again. Copies are found by
+length and a piece of the audio, whatever their tags say. "Hide duplicates" shows one row for all files of a track: the same audio, or the same artist,
+title and length. It changes no file; only Duplicates compares files in full. A playlist and a set take a track once, also when another file of it is chosen.
+Importing a folder or a playlist file keeps what it holds.
+
+Energy goes from 1 to 10 within a style: choose one under Style to rank its tracks among each other. Without a choice, each track is ranked in its own style.
+
+Export... on a playlist or a set copies its tracks, byte for byte, into a new folder, numbered in playlist order (`--no-numbers` leaves the numbers
+off). Nothing that exists is overwritten. For rekordbox (`--rekordbox`) the folder also gets an `.m3u8`, without any BPM, grid, key or cue of
+dj-organizer: turn on Auto Analysis, then File > Import > Import Playlist. The list holds bare file names; when rekordbox does not find the files, give
+the folder as its computer sees it (`--there E:\Friday`) for full paths. Ogg, Opus and WMA files are left out, because rekordbox cannot read them.
+This has not been tried on a real rekordbox yet.
 
 Before the first `organize --apply`, back up the music and the rekordbox library: moving files breaks the paths in rekordbox.
 Only `purge` deletes music. Only `format` erases a drive, after you type its name.
 
 The mixer is at the bottom of the window: A and B at a track load it on one of two decks, and Preview mix plays how the tracks of a set or playlist go into
 each other. Playing never changes a file. A track takes 10 MB of memory a minute; of a very long one only the first 20 minutes or so are loaded.
+
+Automix hands the decks over to the set or playlist and back: switched off, what plays goes on and the decks are yours. Curve sets how long the crossfader
+leaves both decks at full volume.
+
+A deck whose track has no beat grid offers Analyse right there, and the Grid row can analyse it again.
 
 Under each waveform are eight cue pads: press one to go there, an empty one to set a cue, right-click for its name, colour, a loop or Delete. The analysis finds
 the parts of a track (intro, beat, breaks, outro) and sets Mix in, Drop, Break and Mix out by itself; it never touches a cue of yours, and says so when it is not
@@ -104,7 +124,8 @@ The Set builder takes only tracks with the tags you choose, never those with a t
 suggested from genres and folder names and count only after you accept them. Draw the BPM and energy you want over the set, say how long you plan to play
 each track (60 minutes at 3:00 is 20 tracks; Preview mix follows it), keep the tracks you like and change the others. A saved set is an ordinary playlist that can be opened and changed again.
 Swap and Add open a search over all tracks: type words in any order, Enter takes one, Shift+Enter plays it on a free deck. Tracks that fit come first, the others say
-why not. Drag tracks by their number, or a search result onto a track or between two. Remove, or Delete on the selected tracks, takes them out of this set only: no file is deleted, and they stay out when you change the others, until you add them again. Open starts from any playlist, and Import playlist file from an .m3u or .m3u8;
+why not. Drag tracks by their number, or a search result onto a track or between two. Remove, or Delete on the selected tracks, takes them out of this set only: no file is deleted, and they stay out when you change the others, until you add them again. Tracks picked in the Library (Use in set builder), in a playlist (Build a set around these) or under Built around are in every set built; the program chooses their places.
+Open starts from any playlist, and Import playlist file from an .m3u or .m3u8;
 both stay as they are until you save over them. Without a start and end BPM a steady rise goes evenly through the tempos of your tracks.
 F11 or the button on the left switches full screen; Escape leaves it once no search, drag or selection is open.
 On the command line: `dj-organizer build-set --minutes 60 --each 3:00 --tag Schranz --not-tag Hip-Hop --bpm-curve 0=150,60=160,100=152`.

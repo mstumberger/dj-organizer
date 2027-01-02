@@ -12,8 +12,8 @@ use dj_organizer_core::{
     rusqlite::{Connection, Transaction, TransactionBehavior, params},
 };
 use dj_organizer_setbuild::{
-    Blocked, BuildError, Fix, Length, Options, Place, Slot, Track as Candidate, Wish, build_even,
-    check, played, relax, rise,
+    Blocked, BuildError, Fix, Length, MOST_PICKED, Options, Place, Slot, Track as Candidate, Why,
+    Wish, build_even, check, played, relax, rise,
 };
 use dj_organizer_tags::{self as tags, Out, Part, Sources};
 use serde::{Deserialize, Serialize};
@@ -22,11 +22,16 @@ use serde_json::{Value, json};
 use crate::{
     App, lines,
     playlists::{check_name, ids, name_of, put, write_lists},
+    same::Same,
+    setlists::file_name,
     show_path,
 };
 
 /// Length of a track that has none in its tags.
 const SECONDS: f64 = 300.0;
+/// Why a picked track cannot be in a set.
+const NOT_READY: &str = "It has no BPM and key yet. Analyse it in the Library.";
+const NOT_THERE: &str = "It is not in the library any more.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Lock {
@@ -55,6 +60,8 @@ pub(crate) struct Recipe {
     last: Option<i64>,
     /// The tracks the user keeps, with their places.
     locks: Vec<Lock>,
+    /// Tracks that must be in the set, wherever they fit.
+    around: Vec<i64>,
     /// Tracks of the last tries.
     tired: Vec<i64>,
     /// Tracks taken out of the set by hand: no search brings them back.
@@ -80,6 +87,7 @@ impl Default for Recipe {
             first: None,
             last: None,
             locks: Vec::new(),
+            around: Vec::new(),
             tired: Vec::new(),
             removed: Vec::new(),
             trusted_keys: false,
@@ -120,6 +128,7 @@ impl Recipe {
             first: self.first,
             last: self.last,
             locks,
+            around: self.around.clone(),
             master_tempo: self.master_tempo,
             seed: self.seed.into(),
             wish: self.wish.clone(),
@@ -129,10 +138,15 @@ impl Recipe {
         })
     }
 
-    /// Tracks the user chose by hand. They stay whatever the sources say.
-    fn chosen(&self) -> impl Iterator<Item = i64> {
+    /// Tracks the user gave a place.
+    fn placed(&self) -> impl Iterator<Item = i64> {
         let kept = self.locks.iter().map(|l| l.id);
         kept.chain(self.first).chain(self.last)
+    }
+
+    /// Tracks the user chose by hand. They stay whatever the sources say.
+    fn chosen(&self) -> impl Iterator<Item = i64> {
+        self.placed().chain(self.around.iter().copied())
     }
 }
 
@@ -173,6 +187,8 @@ pub(crate) struct Pool {
     unsure: usize,
     /// Usable, but removed by hand.
     removed: usize,
+    /// Usable, but the same track as one that is.
+    copies: usize,
 }
 
 pub(crate) fn candidate(t: &Track) -> Option<Candidate> {
@@ -201,9 +217,14 @@ pub(crate) fn pool(
         no_bpm: 0,
         unsure: 0,
         removed: 0,
+        copies: 0,
     };
     let removed: HashSet<i64> = recipe.removed.iter().copied().collect();
-    for t in analysis::load_tracks(conn, None)? {
+    let all = analysis::load_tracks(conn, None)?;
+    // No set has a track twice, whichever file it is. What was removed stays out as a copy too.
+    let same = Same::of(conn, &all)?;
+    let mut seen: HashSet<i64> = chosen.union(&removed).map(|id| same.track(*id)).collect();
+    for t in all {
         let out = filter.out(t.id);
         p.total += usize::from(out != Some(Out::NotListed));
         let ready = candidate(&t);
@@ -223,6 +244,10 @@ pub(crate) fn pool(
             }
             if removed.contains(&t.id) {
                 p.removed += 1;
+                continue;
+            }
+            if !seen.insert(same.track(t.id)) {
+                p.copies += 1;
                 continue;
             }
         }
@@ -295,7 +320,70 @@ impl Pool {
         set.iter().map(|s| self.slot(s)).collect()
     }
 
-    fn blocked(&self, b: &Blocked) -> Value {
+    /// Why this picked track cannot be used, or nothing.
+    fn trouble(&self, id: i64) -> &'static str {
+        match self.tracks.get(&id).map(candidate) {
+            Some(Some(_)) => "",
+            Some(None) => NOT_READY,
+            None => NOT_THERE,
+        }
+    }
+
+    /// The picked tracks for the page, each once and in the order asked.
+    fn around(&self, conn: &Connection, recipe: &Recipe) -> anyhow::Result<Vec<Value>> {
+        let mut seen = HashSet::new();
+        let ids = recipe.around.iter().filter(|id| seen.insert(**id));
+        ids.map(|&id| {
+            let mut row = match self.tracks.get(&id) {
+                Some(t) => track_row(t),
+                None => {
+                    let (name, file) = file_name(conn, id)?;
+                    json!({"id": id, "artist": name.artist, "title": name.title, "file": file, "bpm": null, "key": null})
+                }
+            };
+            let why = self.trouble(id);
+            row["usable"] = json!(why.is_empty());
+            row["why"] = json!(why);
+            Ok(row)
+        })
+        .collect()
+    }
+
+    /// Why the picked tracks cannot all be in one set, in words.
+    fn why(&self, why: Why) -> String {
+        let bpm = |id| {
+            let bpm = self.tracks.get(&id).and_then(|t| t.bpm);
+            bpm.map_or(String::new(), |b| format!(" ({b:.1} BPM)"))
+        };
+        match why {
+            Why::TooMany { picked, places } => {
+                format!("Picked tracks: {picked}. Free places in the set: {places}.")
+            }
+            Why::Tempo(id) => format!(
+                "{}{} does not go with the start and end BPM you asked for.",
+                self.name(id),
+                bpm(id)
+            ),
+            Why::Apart(a, b) => format!(
+                "{}{} and {}{} cannot be in one set: too few tracks lead from one to the other in key and BPM.",
+                self.name(a),
+                bpm(a),
+                self.name(b),
+                bpm(b)
+            ),
+            Why::Alone(id) => format!(
+                "{}{} does not fit into this set: too few tracks go with it in key and BPM.",
+                self.name(id),
+                bpm(id)
+            ),
+            Why::Together => {
+                "Each picked track fits, but no set of this length was found with all of them."
+                    .into()
+            }
+        }
+    }
+
+    fn blocked(&self, b: &Blocked, around: &[i64]) -> Value {
         let place = |p: Option<Place>| {
             p.map(|p| json!({"position": p.position, "id": p.id, "name": self.name(p.id)}))
         };
@@ -312,16 +400,29 @@ impl Pool {
                 Fix::Tracks(n) => {
                     json!({"tracks": n, "label": format!("Make the set {n} tracks long")})
                 }
+                Fix::Bpm => json!({"bpm": true, "label": "Clear the start and end BPM"}),
                 Fix::Release(ids) => json!({
                     "release": ids,
                     "label": match ids[..] {
+                        [id] if around.contains(&id) => {
+                            format!("Build it without {}", self.name(id))
+                        }
+                        _ if ids.iter().all(|id| around.contains(id)) => format!(
+                            "Build it without {}",
+                            ids.iter().map(|&id| self.name(id)).collect::<Vec<_>>().join(", ")
+                        ),
                         [id] => format!("Do not keep {}", self.name(id)),
                         _ => format!("Do not keep these {} tracks", ids.len()),
                     },
                 }),
             })
             .collect();
-        json!({"from": place(b.between.0), "to": place(b.between.1), "fixes": fixes})
+        let mut blocked =
+            json!({"from": place(b.between.0), "to": place(b.between.1), "fixes": fixes});
+        if b.why.is_some() {
+            blocked["around"] = json!(true);
+        }
+        blocked
     }
 }
 
@@ -332,12 +433,14 @@ impl App {
 
     /// How many tracks a recipe can use, and why others cannot be used.
     pub(crate) fn set_sources(&self, recipe: Recipe) -> anyhow::Result<Value> {
-        let p = pool(&self.library()?, &recipe, [])?;
+        let conn = self.library()?;
+        let p = pool(&conn, &recipe, [])?;
         // Also where a curve is drawn or no length is given yet: a new curve starts from here.
         let plain = Options {
             length: recipe.options().map_or(Length::Tracks(20), |o| o.length),
             max_step: recipe.max_step,
             each: recipe.each,
+            around: recipe.around.clone(),
             ..Options::default()
         };
         let bpm = rise(&p.usable, &plain);
@@ -353,9 +456,11 @@ impl App {
             "no_bpm": p.no_bpm,
             "unsure": p.unsure,
             "removed": p.removed,
+            "copies": p.copies,
             "bpm": [bpm.map(|b| b.0), bpm.map(|b| b.1)],
             "first": p.pinned(recipe.first),
             "last": p.pinned(recipe.last),
+            "around": p.around(&conn, &recipe)?,
             "mean_seconds": seconds / p.usable.len().max(1) as f64,
         }))
     }
@@ -365,7 +470,22 @@ impl App {
         let own = self.searches.fetch_add(1, Ordering::SeqCst) + 1;
         let stop = || self.searches.load(Ordering::SeqCst) != own;
         let options = recipe.options()?;
-        let p = pool(&self.library()?, &recipe, [])?;
+        let conn = self.library()?;
+        let p = pool(&conn, &recipe, [])?;
+        ensure!(
+            recipe.around.len() <= MOST_PICKED,
+            "Pick at most {MOST_PICKED} tracks to build a set around."
+        );
+        for &id in &recipe.around {
+            let why = p.trouble(id);
+            if !why.is_empty() {
+                let name = match p.tracks.get(&id) {
+                    Some(t) => shown(t),
+                    None => file_name(&conn, id)?.0,
+                };
+                anyhow::bail!("{name} cannot be in the set. {why}");
+            }
+        }
         ensure!(
             !p.usable.is_empty(),
             "{}",
@@ -379,7 +499,7 @@ impl App {
                 "No track here has a BPM and a key. Analyse them in the Library first."
             }
         );
-        for id in recipe.chosen() {
+        for id in recipe.placed() {
             ensure!(
                 p.usable.iter().any(|t| t.id == id),
                 "{} cannot be kept: it is gone or has no BPM and key.",
@@ -396,7 +516,16 @@ impl App {
             Err(BuildError::Stopped) => Ok(json!({"superseded": true})),
             Err(e) => match relax(&p.usable, &options, &stop) {
                 _ if stop() => Ok(json!({"superseded": true})),
-                Some(b) => Ok(json!({"blocked": p.blocked(&b), "why": lines(&e.to_string())})),
+                Some(b) => {
+                    let why = match b.why {
+                        Some(why) => p.why(why),
+                        None if e == BuildError::Around => {
+                            "The tracks you keep in their places leave no way through.".into()
+                        }
+                        None => lines(&e.to_string()),
+                    };
+                    Ok(json!({"blocked": p.blocked(&b, &recipe.around), "why": why}))
+                }
                 None => Err(anyhow::anyhow!(
                     "{e}. Use more tracks, a larger BPM step, or another BPM range."
                 )),
@@ -426,7 +555,7 @@ impl App {
             .into_iter()
             .map(|t| (t.id, t))
             .collect();
-        let kept: HashSet<i64> = recipe.chosen().collect();
+        let kept: HashSet<i64> = recipe.placed().collect();
         let options = recipe.options().unwrap_or_default();
         let mut parts = Vec::new();
         for id in &a.ids {
@@ -509,6 +638,8 @@ impl App {
 
         let all = ids(&conn, a.id)?;
         recipe.locks.clear();
+        // One that was taken out of the playlist is not asked for any more.
+        recipe.around.retain(|id| all.contains(id));
         let p = pool(&conn, &recipe, all.iter().copied())?;
         let there: HashSet<i64> = p.usable.iter().map(|t| t.id).collect();
         let left: Vec<i64> = all
@@ -528,6 +659,7 @@ impl App {
         );
         // The playlist may have been given one of them again since.
         recipe.removed.retain(|id| !left.contains(id));
+        recipe.around.retain(|id| left.contains(id));
         let parts = tags::parts(&conn, a.id)?;
         recipe.locks = left
             .iter()

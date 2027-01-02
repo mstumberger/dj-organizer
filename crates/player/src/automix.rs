@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     control::{Player, locked},
-    engine::MixPhase,
+    engine::{HOME_SECONDS, MixPhase},
     plan::{self, Planned},
     track::Track,
 };
@@ -62,6 +62,7 @@ impl Mixer {
         source: Box<dyn TrackSource>,
         from: usize,
         whole: bool,
+        on: Option<usize>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(AtomicI32::new(0));
@@ -82,6 +83,7 @@ impl Mixer {
             asked: asked.clone(),
             status: status.clone(),
             whole,
+            on,
             held: Vec::new(),
         };
         let thread = thread::spawn(move || {
@@ -129,6 +131,8 @@ struct Run {
     asked: Arc<AtomicI32>,
     status: Arc<Mutex<MixStatus>>,
     whole: bool,
+    /// The deck whose track the mix starts from, instead of one of its own.
+    on: Option<usize>,
     /// The decoded tracks of this transition and the next, at most three.
     held: Vec<(usize, Arc<Track>)>,
 }
@@ -150,18 +154,25 @@ impl Run {
                     Err("There are no two readable tracks here.".into())
                 };
             };
-            let mut planned = self.plan(&now, 0.0);
+            let on = self.on.take().filter(|_| now[0].0 == from);
+            let not_before =
+                on.map_or(0.0, |d| self.player.decks()[d].seconds + HOME_SECONDS + 1.0);
+            let mut planned = self.plan(&now, not_before);
             // From the start of the set, or from shortly before the transition that was asked for.
-            if self.whole {
+            if self.whole && on.is_none() {
                 planned.transition.start = match at {
                     0 if !again => Some(0.0),
                     _ => Some(planned.lead),
                 };
             }
             let [out, into] = &now;
-            let mut serial =
-                self.player
-                    .send_transition(planned.transition, Some(&out.1), &into.1, None)?;
+            let mut serial = match on {
+                Some(d) => self.player.send_take_over(planned.transition, d, &into.1)?,
+                None => {
+                    self.player
+                        .send_transition(planned.transition, Some(&out.1), &into.1, None)?
+                }
+            };
             loop {
                 self.say(&now, &planned);
                 if !self.wait(|s, phase| s >= serial && phase != MixPhase::Off)? {

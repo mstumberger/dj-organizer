@@ -91,6 +91,8 @@ pub(crate) struct MixArgs {
     /// Play the tracks in full, not only around the transitions.
     #[serde(default)]
     whole: bool,
+    /// The deck that plays track `from`: the mix goes on from there.
+    on: Option<usize>,
     /// Seconds the set plays each track, and tracks with a time of their own.
     each: Option<f64>,
     #[serde(default)]
@@ -377,10 +379,17 @@ impl App {
             each: a.each,
             times: a.times,
         };
-        self.player
-            .start_mix(Box::new(set), a.from, a.whole)
-            .map_err(said)?;
+        match a.on {
+            Some(d) => self.player.take_over(Box::new(set), a.from, deck(d)?),
+            None => self.player.start_mix(Box::new(set), a.from, a.whole),
+        }
+        .map_err(said)?;
         Ok(self.player_view())
+    }
+
+    pub(crate) fn mix_leave(&self) -> Value {
+        self.player.leave_mix();
+        self.player_view()
     }
 
     pub(crate) fn mix_step(&self, a: StepArgs) -> anyhow::Result<Value> {

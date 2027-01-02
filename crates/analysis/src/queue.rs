@@ -46,6 +46,15 @@ fn free_memory() -> Option<u64> {
     Some(system.available_memory()).filter(|free| *free > 0)
 }
 
+/// The window, the player and other programs come before this thread. It works without that too.
+#[cfg(unix)]
+fn step_back() {
+    let _ = rustix::process::nice(10);
+}
+
+#[cfg(windows)]
+fn step_back() {}
+
 /// Files with the same number are read one after another.
 #[cfg(unix)]
 fn drive(path: &Path, _seen: &mut Vec<PathBuf>) -> u64 {
@@ -122,6 +131,7 @@ pub fn analyze_many(
     // Also bounds what the decoders do in parallel inside.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
+        .start_handler(|_| step_back())
         .build()
         .map_err(|e| AnalysisError::Input(e.to_string()))?;
     let mut drives: BTreeMap<u64, Vec<(i64, PathBuf, u64)>> = BTreeMap::new();

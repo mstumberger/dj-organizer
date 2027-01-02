@@ -1,8 +1,11 @@
 //! A set whose transitions stay in key. It rises in BPM and energy, or follows a drawn wish. Pure logic, no I/O.
 
+mod guide;
 mod judge;
+mod keys;
 mod plan;
 mod relax;
+mod routes;
 mod search;
 
 use std::collections::BTreeMap;
@@ -11,8 +14,8 @@ use dj_organizer_core::CamelotKey;
 use serde::{Deserialize, Serialize};
 
 pub use judge::{Alternative, Gap, alternatives, check, fits, follow};
-pub use plan::{played, rise};
-pub use relax::{Blocked, Fix, Place, relax};
+pub use plan::{MOST_PICKED, played, rise};
+pub use relax::{Blocked, Fix, Place, Why, relax};
 pub use search::{build, build_even, build_until};
 
 pub(crate) const EPS: f64 = 1e-9;
@@ -63,6 +66,8 @@ pub struct Options {
     pub last: Option<i64>,
     /// Position (from 1) to track id.
     pub locks: BTreeMap<usize, i64>,
+    /// Tracks that must be in the set; the search chooses their places.
+    pub around: Vec<i64>,
     pub master_tempo: bool,
     pub seed: u64,
     pub wish: Wish,
@@ -84,6 +89,7 @@ impl Default for Options {
             first: None,
             last: None,
             locks: BTreeMap::new(),
+            around: Vec::new(),
             master_tempo: true,
             seed: 0,
             wish: Wish::default(),
@@ -197,6 +203,8 @@ pub enum BuildError {
     /// A newer request took over.
     #[error("the search was stopped")]
     Stopped,
+    #[error("the picked tracks cannot all be in one set")]
+    Around,
     #[error("{}", no_path(*position, *after, need_keys, *bpm_min, *bpm_max))]
     NoPath {
         /// The first position that could not be filled, from 1.

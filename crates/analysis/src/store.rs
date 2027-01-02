@@ -196,6 +196,49 @@ pub fn save(conn: &Connection, file_id: i64, a: &Analysis) -> Result<(), Analysi
     Ok(())
 }
 
+/// Gives a file the whole result of another one with exactly the same audio, corrections by hand
+/// included. False when the user has already corrected something on it: then nothing changes.
+pub fn copy(conn: &Connection, from: i64, to: i64) -> Result<bool, AnalysisError> {
+    prepare(conn)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let by_hand: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM analysis WHERE file_id = ?1 AND (grid_manual OR key_manual))
+             OR EXISTS(SELECT 1 FROM cues WHERE file_id = ?1 AND manual)",
+        [to],
+        |r| r.get(0),
+    )?;
+    if by_hand {
+        return Ok(false);
+    }
+    for (table, columns) in [
+        ("waveforms", "columns, lufs, peak_db"),
+        ("structures", "method, sections, points, phrase_ms, note"),
+        (
+            "analysis",
+            "bpm, bpm_confidence, key, key_confidence, key_source, first_beat_ms, energy, engine,
+             review_reason, grid_manual, key_manual",
+        ),
+    ] {
+        let copied = tx.execute(
+            &format!(
+                "INSERT OR REPLACE INTO {table}(file_id, {columns})
+                 SELECT ?2, {columns} FROM {table} WHERE file_id = ?1"
+            ),
+            params![from, to],
+        )?;
+        if copied == 0 {
+            return Ok(false);
+        }
+    }
+    if let Some(parts) = cues::load_structure(&tx, to)? {
+        let mut mine = cues::load(&tx, to)?;
+        mine.refresh(&parts.points);
+        cues::store(&tx, to, &mine)?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
 /// The stored grid, in seconds.
 fn grid(
     conn: &Connection,
@@ -277,6 +320,7 @@ pub struct Track {
     pub key_source: Option<KeySource>,
     key_trusted: bool,
     pub first_beat_ms: Option<f64>,
+    /// Its power, see [`power`]; comparable only among tracks.
     pub energy: Option<f64>,
     pub review_reason: Option<String>,
 }
@@ -306,15 +350,52 @@ impl Track {
     }
 }
 
-const SELECT: &str = "SELECT f.id, f.path, f.artist, f.title, f.duration_ms, a.bpm, a.key, a.first_beat_ms, a.energy, a.review_reason, a.key_source, a.key_confidence, coalesce(a.engine, '')
-     FROM files f LEFT JOIN analysis a ON a.file_id = f.id";
+const SELECT: &str = "SELECT f.id, f.path, f.artist, f.title, f.duration_ms, a.bpm, a.key, a.first_beat_ms, a.energy, a.review_reason, a.key_source, a.key_confidence, coalesce(a.engine, '')";
+
+/// How hard a track hits, 0 to 1: its tempo, how far kick and bass drop out and slam back in, and how
+/// much they weigh. All against the track's own peaks, so neither the volume nor a squashed master
+/// counts, as they do in the stored energy. That one stands in where there is no waveform.
+fn power(energy: f64, columns: Option<Vec<u8>>, bpm: Option<f64>) -> f64 {
+    let columns = columns.unwrap_or_default();
+    let (columns, _) = columns.as_chunks::<4>();
+    if columns.len() < 2 {
+        return energy;
+    }
+    let band = |b: usize| columns.iter().map(move |c| f64::from(c[b]));
+    let part = |b: usize, share: f64| {
+        let mut all: Vec<f64> = band(b).collect();
+        all.sort_by(f64::total_cmp);
+        all[(all.len() as f64 * share) as usize]
+    };
+    let count = columns.len() as f64;
+    let top = part(0, 0.9).max(1.0);
+    let slam = band(1)
+        .zip(band(1).skip(1))
+        .map(|(a, b)| (b - a).abs())
+        .sum::<f64>()
+        / count
+        / top;
+    let weight = band(1).sum::<f64>() / band(3).sum::<f64>().max(count);
+    let unit = |v: f64, lo: f64, hi: f64| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+    0.4 * unit(bpm.unwrap_or(135.0), 100.0, 165.0)
+        + 0.3 * unit(slam, 0.03, 0.10)
+        + 0.15 * unit(weight, 0.8, 1.5)
+        + 0.15 * unit(part(1, 0.5) / top, 0.6, 1.0)
+}
 
 fn query(
     conn: &Connection,
     tail: &str,
     args: impl dj_organizer_core::rusqlite::Params,
 ) -> Result<Vec<Track>, AnalysisError> {
-    let mut stmt = conn.prepare(&format!("{SELECT} {tail}"))?;
+    let (loud, join) = if has_waveforms(conn)? {
+        ("w.columns", "LEFT JOIN waveforms w ON w.file_id = f.id")
+    } else {
+        ("NULL", "")
+    };
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT}, {loud} FROM files f LEFT JOIN analysis a ON a.file_id = f.id {join} {tail}"
+    ))?;
     let rows = stmt.query_map(args, |r| {
         let source = r
             .get::<_, Option<String>>(10)?
@@ -328,7 +409,12 @@ fn query(
             bpm: r.get(5)?,
             key: r.get::<_, Option<String>>(6)?.and_then(|k| k.parse().ok()),
             first_beat_ms: r.get(7)?,
-            energy: r.get(8)?,
+            energy: r
+                .get::<_, Option<f64>>(8)?
+                .map(|e| {
+                    Ok::<_, dj_organizer_core::rusqlite::Error>(power(e, r.get(13)?, r.get(5)?))
+                })
+                .transpose()?,
             review_reason: r.get(9)?,
             key_source: source,
             key_trusted: trusted(source, r.get(11)?, &r.get::<_, String>(12)?),

@@ -22,7 +22,7 @@ pub use keys::{KeySource, parse_key, tag_key};
 pub use loudness::{Loudness, measure};
 pub use queue::{analyze_many, default_workers, workers};
 pub use store::{
-    Analysis, ENGINE, GridEdit, REVIEW_BELOW, Track, combine, edit_grid, has_waveforms,
+    Analysis, ENGINE, GridEdit, REVIEW_BELOW, Track, combine, copy, edit_grid, has_waveforms,
     load_tracks, prepare, resolve, review_list, save, set_key, targets, trusted,
 };
 

@@ -94,6 +94,8 @@ pub(crate) struct Choices {
     pub seconds: f64,
     pub hold: f64,
     pub bass_swap: bool,
+    /// Of the crossfader, see `Command::Curve`.
+    pub curve: f32,
     /// Waveforms in the colours of the bands.
     pub bands: bool,
     /// Both decks are zoomed together.
@@ -108,6 +110,7 @@ pub(crate) struct ChoicesArgs {
     seconds: Option<f64>,
     hold: Option<f64>,
     bass_swap: Option<bool>,
+    curve: Option<f32>,
     bands: Option<bool>,
     linked: Option<bool>,
 }
@@ -120,6 +123,7 @@ impl Default for Choices {
             seconds: s.seconds,
             hold: s.hold,
             bass_swap: s.bass_swap,
+            curve: 0.5,
             bands: true,
             linked: true,
         }
@@ -142,10 +146,11 @@ impl Choices {
             seconds: a.seconds.unwrap_or(self.seconds),
             hold: a.hold.unwrap_or(self.hold),
             bass_swap: a.bass_swap.unwrap_or(self.bass_swap),
+            curve: a.curve.unwrap_or(self.curve),
             bands: a.bands.unwrap_or(self.bands),
             linked: a.linked.unwrap_or(self.linked),
         };
-        new.style().is_valid().then_some(new)
+        (new.style().is_valid() && (0.0..=0.95).contains(&new.curve)).then_some(new)
     }
 
     /// What cannot be understood counts as not chosen.
@@ -185,14 +190,15 @@ pub(crate) struct Desk {
     dir: PathBuf,
 }
 
-const NO_GRID: &str =
-    "has no beat grid. Analyse it, set its BPM and first beat in the Library, or tap it in.";
+const NO_GRID: &str = "has no beat grid. Press Analyse on the deck, set its BPM and first beat in the Library, or tap it in.";
 
 impl Desk {
     /// `dir` is where the settings are.
     pub fn new(player: Arc<Player>, dir: PathBuf) -> Self {
         let choices = Choices::load(&dir.join("mixer.json"));
         player.set_style(choices.style());
+        // Without a sound device it is taken in with the next command.
+        let _ = player.post(Command::Curve(choices.curve));
         let (hands, problem) = Hands::load(dir.join("midi.json"));
         Self {
             player,
@@ -228,6 +234,7 @@ impl Desk {
         if new != *choices {
             *choices = new;
             self.player.set_style(new.style());
+            self.send(Command::Curve(new.curve), false)?;
             write_whole(&self.dir.join("mixer.json"), &serde_json::to_vec(&new)?)
                 .context("the choice could not be saved")?;
         }

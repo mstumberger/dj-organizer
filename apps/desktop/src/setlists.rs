@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, ensure};
 use dj_organizer_analysis as analysis;
 use dj_organizer_core::{
-    paths,
+    ShownName, paths,
     rusqlite::{Connection, OptionalExtension},
     shown_name,
 };
@@ -208,8 +208,8 @@ impl Files {
     }
 }
 
-/// The name of any file the library has ever seen.
-fn name_of_file(conn: &Connection, id: i64) -> anyhow::Result<String> {
+/// The name of any file the library has ever seen, and of the track in it, for the page.
+pub(crate) fn file_name(conn: &Connection, id: i64) -> anyhow::Result<(ShownName, Option<String>)> {
     let row = conn
         .query_row(
             "SELECT path, artist, title FROM files WHERE id = ?1",
@@ -223,17 +223,25 @@ fn name_of_file(conn: &Connection, id: i64) -> anyhow::Result<String> {
             },
         )
         .optional()?;
-    Ok(row.map_or_else(
-        || "a deleted track".into(),
-        |(path, artist, title)| {
-            let name = shown_name(
-                &bytes_path(path),
-                &artist.unwrap_or_default(),
-                &title.unwrap_or_default(),
-            );
-            text(&name.to_string())
-        },
-    ))
+    let Some((path, artist, title)) = row else {
+        let title = "a deleted track".into();
+        let name = ShownName {
+            title,
+            ..ShownName::default()
+        };
+        return Ok((name, None));
+    };
+    let path = bytes_path(path);
+    let name = shown_name(
+        &path,
+        &artist.unwrap_or_default(),
+        &title.unwrap_or_default(),
+    );
+    let name = ShownName {
+        artist: text(&name.artist),
+        title: text(&name.title),
+    };
+    Ok((name, path.file_name().map(|n| show_path(n.as_ref()))))
 }
 
 /// The tracks `all` as a set in this order, with a flow made from them.
@@ -260,7 +268,7 @@ fn as_set(
             None => "the file is not there any more, or left out of the library",
         };
         left.push(Left {
-            name: name_of_file(conn, id)?,
+            name: file_name(conn, id)?.0.to_string(),
             why: why.into(),
         });
     }

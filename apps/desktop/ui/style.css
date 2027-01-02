@@ -181,6 +181,7 @@ dd { margin: 0; font-variant-numeric: tabular-nums; font-size: 1.2rem; font-weig
 .lists { list-style: none; margin: 0; padding: 0; }
 .lists button { display: flex; justify-content: space-between; gap: 0.5rem; width: 100%; text-align: left; white-space: normal; margin-bottom: 0.25rem; }
 .lists button[aria-current] { border-color: var(--accent); box-shadow: inset 3px 0 var(--accent); }
+.lists.choose { max-height: 40vh; overflow: auto; }
 
 .setform { display: flex; flex-wrap: wrap; gap: 0 1.2rem; align-items: flex-end; border-bottom: 1px solid var(--line); padding-bottom: 0.6rem; }
 .setform > .check, .setform > button { margin: 0.4rem 0; }

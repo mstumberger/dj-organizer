@@ -8,6 +8,10 @@ use crate::{BuildError, EPS, Length, Options, Point, Track, semitones};
 
 /// How far a track may be pitched to meet the tempo ramp.
 pub(crate) const MAX_PITCH: f64 = 0.06;
+/// How far from the picked tracks a rise around them starts and ends.
+const AROUND: f64 = 1.04;
+/// More picked tracks than this are a playlist to sort, not a set to build.
+pub const MOST_PICKED: usize = 100;
 /// Where a track has no usable length.
 const USUAL_LENGTH: f64 = 300.0;
 
@@ -21,6 +25,8 @@ pub(crate) struct Plan<'a> {
     /// Pool index fixed at a position (from 0).
     pub fixed: Vec<Option<usize>>,
     pub is_fixed: Vec<bool>,
+    /// Picked tracks without a place, from slow to fast.
+    pub around: Vec<usize>,
     pub opts: &'a Options,
     /// The middle of each position, 0 to 1.
     pub at: Vec<f64>,
@@ -45,6 +51,17 @@ pub fn played(track: &Track, opts: &Options) -> f64 {
 
 pub(crate) fn key_index(key: CamelotKey) -> usize {
     usize::from(key.number() - 1) * 2 + usize::from(key.mode() == Mode::Major)
+}
+
+/// The key with this index.
+pub(crate) fn key_at(index: usize) -> CamelotKey {
+    let mode = if index.is_multiple_of(2) {
+        Mode::Minor
+    } else {
+        Mode::Major
+    };
+    let first = CamelotKey::from_pitch_class(0, mode);
+    first.step((index / 2) as i32 + 1 - i32::from(first.number()))
 }
 
 fn invalid<T>(text: impl Into<String>) -> Result<T, BuildError> {
@@ -122,6 +139,13 @@ pub(crate) fn locks(n: usize, opts: &Options) -> Result<BTreeMap<usize, i64>, Bu
     Ok(locks)
 }
 
+/// The picked tracks that have no place yet, each once.
+pub(crate) fn picked(locks: &BTreeMap<usize, i64>, opts: &Options) -> Vec<i64> {
+    let mut seen: HashSet<i64> = locks.values().copied().collect();
+    let new = |id: &i64| seen.insert(*id);
+    opts.around.iter().copied().filter(new).collect()
+}
+
 /// The first and last BPM a steady rise aims at: what was asked for, and the pool where nothing was. It
 /// stays within tempos that allowed steps can go through, and rises no faster than they can. None for a
 /// drawn curve.
@@ -134,7 +158,13 @@ pub fn rise(tracks: &[Track], opts: &Options) -> Option<(f64, f64)> {
     }
     let pool = usable(tracks);
     let n = number_of_tracks(&pool, opts).ok()?;
+    let locks = locks(n, opts).ok()?;
     let step = 1.0 + opts.max_step / 100.0;
+    // A little slower than the steps allow leaves a choice of tracks.
+    let most = (1.0 + 0.8 * (step - 1.0)).powi(n.min(10_000) as i32 - 1);
+    if let Some(ends) = rise_around(&pool, opts, &locks, most) {
+        return Some(ends);
+    }
     let mut bpm: Vec<f64> = pool.iter().map(|t| t.bpm).collect();
     bpm.sort_by(f64::total_cmp);
     // The slowest and fastest few are often read at half or double tempo.
@@ -142,7 +172,7 @@ pub fn rise(tracks: &[Track], opts: &Options) -> Option<(f64, f64)> {
     let usual = bpm.get(part(0.05)..=part(0.95))?;
     let stretches: Vec<&[f64]> = usual.chunk_by(|a, b| *b <= a * step + EPS).collect();
     // The first track that has its place says where the set is, as a start does.
-    let placed = locks(n, opts).ok()?.into_values().next();
+    let placed = locks.into_values().next();
     let placed = placed.and_then(|id| pool.iter().find(|t| t.id == id).map(|t| t.bpm));
     let stretch = match (opts.start_bpm.or(placed), opts.end_bpm) {
         (Some(from), _) => stretches.iter().find(|s| s[s.len() - 1] >= from),
@@ -156,12 +186,38 @@ pub fn rise(tracks: &[Track], opts: &Options) -> Option<(f64, f64)> {
         (None, end, Some((low, _))) => end.map_or(low, |b| b.min(low)),
         (None, None, None) => return placed.map(|p| (p, p)),
     };
-    // A little slower than the steps allow leaves a choice of tracks.
-    let most = a * (1.0 + 0.8 * (step - 1.0)).powi(n.min(10_000) as i32 - 1);
     let b = opts
         .end_bpm
-        .unwrap_or_else(|| ends.map_or(a, |e| e.1).max(a).min(most));
+        .unwrap_or_else(|| ends.map_or(a, |e| e.1).max(a).min(a * most));
     Some((a, b))
+}
+
+/// The rise around picked tracks: near them, whatever else the pool has. None when nothing is picked.
+fn rise_around(
+    pool: &[&Track],
+    opts: &Options,
+    locks: &BTreeMap<usize, i64>,
+    most: f64,
+) -> Option<(f64, f64)> {
+    let around = picked(locks, opts);
+    if around.is_empty() {
+        return None;
+    }
+    let at = |id: &i64| Some(pool[pool.binary_search_by_key(id, |t| t.id).ok()?].bpm);
+    let own: Vec<f64> = around.iter().chain(locks.values()).filter_map(at).collect();
+    let slow = own.iter().copied().reduce(f64::min)?;
+    let fast = own.iter().copied().reduce(f64::max)?;
+    // A short set has less room beside them.
+    let room = (most * slow / fast).max(1.0).sqrt().min(AROUND);
+    let near = |t: &&&Track| (slow / room..=fast * room).contains(&t.bpm);
+    let has = pool.iter().filter(near).map(|t| t.bpm);
+    let low = has.clone().fold(slow, f64::min);
+    let high = has.fold(fast, f64::max);
+    Some(match (opts.start_bpm, opts.end_bpm) {
+        (Some(a), _) => (a, high.max(a)),
+        (None, Some(b)) => (low.min(b), b),
+        (None, None) => (low, high),
+    })
 }
 
 pub(crate) fn plan<'a>(tracks: &'a [Track], opts: &'a Options) -> Result<Plan<'a>, BuildError> {
@@ -220,6 +276,21 @@ pub(crate) fn plan_beside<'a>(
         *slot = Some(index);
         is_fixed[index] = true;
     }
+    let mut around = Vec::new();
+    for id in picked(&locks, opts) {
+        let Ok(index) = pool.binary_search_by_key(&id, |t| t.id) else {
+            return invalid(format!(
+                "picked track {id} is not in the pool or has no BPM and key"
+            ));
+        };
+        around.push(index);
+    }
+    if around.len() > MOST_PICKED {
+        return invalid(format!(
+            "a set can be built around at most {MOST_PICKED} tracks"
+        ));
+    }
+    around.sort_by(|&a, &b| pool[a].bpm.total_cmp(&pool[b].bpm).then(a.cmp(&b)));
     let ramp = match (opts.start_bpm, opts.end_bpm) {
         (Some(a), Some(b)) if !drawn => {
             let ratio = if n > 1 {
@@ -284,6 +355,9 @@ pub(crate) fn plan_beside<'a>(
             tired[i] += 4.0;
         }
     }
+    for &i in &around {
+        tired[i] = 0.0;
+    }
     Ok(Plan {
         rank: ranks(&pool, outside),
         pool,
@@ -291,6 +365,7 @@ pub(crate) fn plan_beside<'a>(
         ramp,
         fixed,
         is_fixed,
+        around,
         opts,
         at,
         wish_bpm,
@@ -368,6 +443,26 @@ impl Plan<'_> {
         self.wish_bpm
             .as_ref()
             .is_some_and(|w| position > 0 && w[position] < w[position - 1] - EPS)
+    }
+
+    /// Whether the BPM of the tracks never falls, so that picked tracks can only come from slow to fast.
+    pub fn rises(&self) -> bool {
+        self.ramp.is_none() && !(0..self.n).any(|i| self.falls(i))
+    }
+
+    /// Places from `position` on that the user has not decided.
+    pub fn free(&self, position: usize) -> usize {
+        self.fixed[position..]
+            .iter()
+            .filter(|f| f.is_none())
+            .count()
+    }
+
+    /// Pool indices of the tracks in these tempos, from slow to fast.
+    pub fn between(&self, min: f64, max: f64) -> &[usize] {
+        let below = |limit: f64| self.by_bpm.partition_point(|&t| self.pool[t].bpm < limit);
+        let to = self.by_bpm.partition_point(|&t| self.pool[t].bpm <= max);
+        &self.by_bpm[below(min)..to]
     }
 
     /// The BPMs a track's own tempo may have at `position`, after a track at `previous` BPM.

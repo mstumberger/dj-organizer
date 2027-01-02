@@ -545,3 +545,75 @@ fn the_crossfader_goes_back_to_the_middle_when_a_preview_is_over_and_silent() {
     thread::sleep(Duration::from_millis(100));
     assert_eq!(place(), 0.9);
 }
+
+#[test]
+fn a_mix_takes_over_the_track_that_plays_and_leaves_without_stopping_it() {
+    let s = |hz| Some(song(60.0, 128.0, hz));
+    let songs = || Box::new(Songs(vec![s(500.0), s(600.0), s(700.0)]));
+    let player = Arc::new(Player::new(Box::new(Fake::default())));
+    player.load(1, &s(500.0).unwrap()).unwrap();
+    player.send(Command::Seek(1, 5.0)).unwrap();
+    player.send(Command::Tempo(1, 1.03)).unwrap();
+    player.send(Command::Play(1)).unwrap();
+    let serial = player.view().decks[1].serial;
+    player.take_over(songs(), 0, 1).unwrap();
+    let ready = |p: &Player| p.view().mix.is_some_and(|m| m.running && !m.loading);
+    until("the first pair", || {
+        ready(&player) && player.view().decks[0].serial != 0
+    });
+    let v = player.view();
+    assert_eq!(v.decks[1].serial, serial, "the same track plays on");
+    assert!(v.decks[1].playing && v.decks[1].seconds >= 5.0);
+
+    player.leave_mix();
+    let v = player.view();
+    assert!(v.mix.is_none() && v.decks[1].playing);
+    let tempo = v.decks[1].tempo;
+    thread::sleep(Duration::from_millis(50));
+    let v = player.view();
+    assert_eq!(v.decks[1].tempo, tempo, "nothing moves by itself");
+    player.send(Command::Crossfade(0.4)).unwrap();
+    // Another track on the free deck does not stop the one that plays.
+    player.take_over(songs(), 0, 1).unwrap();
+    player.load(0, &s(800.0).unwrap()).unwrap();
+    assert!(!player.mixing() && player.view().decks[1].playing);
+    assert!(
+        player.take_over(songs(), 2, 1).is_err(),
+        "nothing comes after the last"
+    );
+    player.stop();
+}
+
+#[test]
+fn the_curve_of_the_crossfader_keeps_both_decks_up() {
+    let (a, b) = (sine(RATE, 5.0, 500.0), sine(RATE, 5.0, 900.0));
+    let levels = |curve: f32, x: f32| {
+        let mut rig = Rig::new();
+        for (d, t) in [&a, &b].into_iter().enumerate() {
+            let l = rig.loaded(t);
+            rig.send(Command::Load(d, l));
+            rig.send(Command::Gain(d, 0.3));
+            rig.send(Command::Play(d));
+        }
+        rig.send(Command::Curve(curve));
+        rig.send(Command::Crossfade(x));
+        rig.run(0.5);
+        let out = rig.run(1.0);
+        [tone(&out, 500.0), tone(&out, 900.0)]
+    };
+    let ([a, none], [_, b]) = (levels(0.0, 0.0), levels(0.0, 1.0));
+    assert!(none < a * 0.001);
+    let near = |v: [f64; 2], share: f64| {
+        let [x, y] = [v[0] / a, v[1] / b];
+        assert!(
+            (x - share).abs() < 0.02 && (y - share).abs() < 0.02,
+            "{x} {y}"
+        );
+    };
+    near(levels(0.0, 0.5), 0.707);
+    near(levels(0.5, 0.5), 1.0);
+    near(levels(0.95, 0.9), 1.0);
+    for curve in [0.5, 0.95] {
+        assert!(levels(curve, 1.0)[0] < a * 0.001, "silent at the end");
+    }
+}

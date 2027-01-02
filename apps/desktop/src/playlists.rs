@@ -1,19 +1,19 @@
 //! Playlists: import, look, reorder, rename.
 
-use std::{fs, path::PathBuf};
+use std::{collections::HashSet, fs, path::PathBuf};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use dj_organizer_core::{
     MasterLayout,
     paths::typed,
-    rusqlite::{Connection, OptionalExtension, params},
+    rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params},
 };
 use dj_organizer_dedupe::{Session, playlists};
 use dj_organizer_export::names::{fold, printable, safe_name};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{App, Stop, lines, show_path};
+use crate::{App, Stop, lines, same::Same, show_path};
 
 #[derive(Deserialize)]
 pub(crate) struct ImportArgs {
@@ -38,6 +38,23 @@ pub(crate) struct MoveArgs {
     from: usize,
     to: usize,
     /// The track the page saw at `from`.
+    track: i64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AddArgs {
+    /// An existing list, or `name` for a new one.
+    id: Option<i64>,
+    name: Option<String>,
+    ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TakeArgs {
+    id: i64,
+    /// Place in the list, from 0.
+    at: usize,
+    /// The track the page saw there.
     track: i64,
 }
 
@@ -182,5 +199,76 @@ impl App {
         put(&tx, a.id, &list)?;
         tx.commit()?;
         Ok(json!({"warnings": write(&s)?}))
+    }
+
+    /// Puts tracks at the end of a list, each one once.
+    pub(crate) fn add_to_playlist(&self, a: AddArgs) -> anyhow::Result<Value> {
+        ensure!(!a.ids.is_empty(), "Choose tracks first.");
+        let _job = self.edit_job()?;
+        let lib = self.job_library()?;
+        let conn = lib.conn();
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let playlist = match (a.id, &a.name) {
+            (Some(id), None) => {
+                name_of(&tx, id)?;
+                id
+            }
+            (None, Some(name)) => {
+                check_name(&tx, name, None)?;
+                tx.execute("INSERT INTO playlists(name) VALUES (?1)", params![name])?;
+                tx.last_insert_rowid()
+            }
+            _ => bail!("Choose a playlist or name a new one."),
+        };
+        let there: HashSet<i64> = crate::library::rows(&tx)?.iter().map(|r| r.id).collect();
+        let mut list = ids(&tx, playlist)?;
+        // A copy of a track that is in the list is no other track.
+        let same = Same::read(&tx)?;
+        let mut held: HashSet<i64> = list.iter().map(|id| same.track(*id)).collect();
+        let mut asked = HashSet::new();
+        let (mut added, mut already) = (0, 0);
+        for &id in &a.ids {
+            ensure!(
+                there.contains(&id),
+                "A chosen track is not in the library any more. Nothing was added."
+            );
+            if !asked.insert(id) {
+                continue;
+            }
+            if held.insert(same.track(id)) {
+                list.push(id);
+                added += 1;
+            } else {
+                already += 1;
+            }
+        }
+        put(&tx, playlist, &list)?;
+        let name = name_of(&tx, playlist)?;
+        tx.commit()?;
+        Ok(json!({
+            "id": playlist,
+            "name": name,
+            "added": added,
+            "already": already,
+            "warnings": write_lists(conn, &self.layout())?,
+        }))
+    }
+
+    /// Takes one track out of a list; the file and the library stay.
+    pub(crate) fn remove_from_playlist(&self, a: TakeArgs) -> anyhow::Result<Value> {
+        let _job = self.edit_job()?;
+        let lib = self.job_library()?;
+        let conn = lib.conn();
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        name_of(&tx, a.id)?;
+        let mut list = ids(&tx, a.id)?;
+        ensure!(
+            list.get(a.at) == Some(&a.track),
+            "The playlist changed in the meantime. Open it again."
+        );
+        list.remove(a.at);
+        put(&tx, a.id, &list)?;
+        tx.commit()?;
+        Ok(json!({"warnings": write_lists(conn, &self.layout())?}))
     }
 }

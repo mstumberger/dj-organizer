@@ -71,12 +71,19 @@ fn main() {
         length: Length::Tracks(100),
         ..drawn.clone()
     };
+    let around = |opts: &Options, count: i64| Options {
+        around: (1..=count).map(|i| i * 1789).collect(),
+        ..opts.clone()
+    };
     for (name, opts) in [
         ("steady rise, 20 tracks", &steady),
         ("drawn, 20 tracks", &drawn),
         ("drawn, 3 kept, others changed", &kept),
         ("drawn, 100 tracks", &long),
         ("drawn, no way through", &blocked),
+        ("steady, around 5", &around(&steady, 5)),
+        ("drawn, around 5", &around(&drawn, 5)),
+        ("drawn, around 12", &around(&drawn, 12)),
     ] {
         let start = Instant::now();
         let found = build_even(&pool, opts, &|| false).is_ok();

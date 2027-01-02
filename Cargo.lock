@@ -1163,6 +1163,7 @@ dependencies = [
  "rayon",
  "realfft",
  "rekordcrate",
+ "rustix",
  "stratum-dsp",
  "symphonia 0.6.1",
  "sysinfo",
