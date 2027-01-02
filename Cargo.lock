@@ -1073,6 +1073,7 @@ dependencies = [
  "realfft",
  "rekordcrate",
  "stratum-dsp",
+ "symphonia 0.6.1",
  "tempfile",
  "thiserror 2.0.24",
 ]
@@ -1145,6 +1146,7 @@ version = "0.1.0"
 dependencies = [
  "assert_no_alloc",
  "cpal",
+ "dj-organizer-core",
  "rtrb",
  "symphonia 0.6.1",
  "tempfile",

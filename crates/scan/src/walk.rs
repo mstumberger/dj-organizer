@@ -1,9 +1,10 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
 use crate::files::{extension, mtime_ns};
 
@@ -19,6 +20,23 @@ const HIDDEN: &[&str] = &[
     "lost+found",
     ".dj-organizer",
 ];
+
+/// Folders of programming tools: thousands of files, no music. Never entered below the chosen folder.
+const TOOLS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "venv",
+    ".venv",
+    "site-packages",
+    "__pycache__",
+];
+
+/// Whether a path below the chosen folder goes through a tool folder.
+pub fn in_tool_folder(below: &Path) -> bool {
+    below
+        .parent()
+        .is_some_and(|d| d.iter().any(|c| TOOLS.iter().any(|t| c == *t)))
+}
 
 pub fn is_audio(p: &Path) -> bool {
     AUDIO.contains(&extension(p).as_str())
@@ -42,19 +60,38 @@ pub struct Walk {
     pub unreadable: Vec<(PathBuf, String)>,
 }
 
-pub fn walk(root: &Path, excluded: &[PathBuf]) -> Walk {
-    let mut out = Walk::default();
-    let entries = WalkDir::new(root).into_iter().filter_entry(|e| {
+fn entries<'a>(
+    root: &Path,
+    excluded: &'a [PathBuf],
+) -> impl Iterator<Item = walkdir::Result<DirEntry>> + 'a {
+    WalkDir::new(root).into_iter().filter_entry(move |e| {
         if e.depth() == 0 || !e.file_type().is_dir() {
             return true;
         }
         let name = e.file_name().to_string_lossy().to_lowercase();
-        let hidden = HIDDEN.contains(&name.as_str()) || name.starts_with(".trash");
+        let hidden = HIDDEN.contains(&name.as_str())
+            || name.starts_with(".trash")
+            || TOOLS.iter().any(|t| e.file_name() == *t);
         !(hidden || excluded.iter().any(|x| x == e.path()))
-    });
-    for entry in entries {
+    })
+}
+
+/// Whether there is music below `root`. Gives up after `limit`, for folders full of other things.
+pub fn holds_audio(root: &Path, excluded: &[PathBuf], limit: Duration) -> bool {
+    let start = Instant::now();
+    entries(root, excluded)
+        .take_while(|_| start.elapsed() < limit)
+        .flatten()
+        .any(|e| e.file_type().is_file() && is_audio(e.path()))
+}
+
+/// `seen` is told of every folder and file, and whether it is music.
+pub fn walk(root: &Path, excluded: &[PathBuf], seen: &mut dyn FnMut(&DirEntry, bool)) -> Walk {
+    let mut out = Walk::default();
+    for entry in entries(root, excluded) {
         let found = entry.and_then(|e| {
             let audio = e.file_type().is_file() && is_audio(e.path());
+            seen(&e, audio);
             let meta = audio.then(|| e.metadata()).transpose()?;
             Ok((e, meta))
         });

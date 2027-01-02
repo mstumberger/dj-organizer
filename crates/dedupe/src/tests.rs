@@ -84,7 +84,7 @@ impl World {
         let opt = ScanOptions {
             excluded: vec![self.layout.root().join("_quarantine")],
             mounts: Mounts::read().unwrap(),
-            progress: &mut |_, _| {},
+            progress: &mut |_| {},
         };
         scan(&mut s.lib, &roots, opt).unwrap()
     }
@@ -660,7 +660,7 @@ fn another_file_system_and_back() {
     let opt = ScanOptions {
         excluded: vec![],
         mounts: Mounts::read().unwrap(),
-        progress: &mut |_, _| {},
+        progress: &mut |_| {},
     };
     scan(&mut s.lib, std::slice::from_ref(&far), opt).unwrap();
     let r = w.organize(&mut s).unwrap();

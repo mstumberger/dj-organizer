@@ -1,3 +1,5 @@
+import { WAVE_COLORS, bandHeights, drawOrder } from './wavecolors.js';
+
 // Every text from a disk or a tag goes in through textContent: nothing here parses HTML.
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -42,4 +44,21 @@ export function keyChip(key, source, guess) {
 
 export function empty(title, text, ...actions) {
   return h('div', { class: 'empty' }, h('h2', {}, title), h('p', {}, text), h('div', { class: 'row' }, actions));
+}
+
+/** The waveform of a table row: 300 columns of [peak, low, mid, high] as hex text. */
+export function waveform(hex) {
+  const [width, height] = [hex.length / 8, 24];
+  const canvas = h('canvas', { class: 'mini', width, height, 'aria-hidden': 'true' });
+  const c = canvas.getContext('2d');
+  const colors = [WAVE_COLORS.low, WAVE_COLORS.mid, WAVE_COLORS.high];
+  for (let x = 0; x < width; x++) {
+    const heights = bandHeights([2, 4, 6].map((at) => parseInt(hex.slice(x * 8 + at, x * 8 + at + 2), 16)));
+    for (const band of drawOrder(heights)) {
+      const tall = heights[band] * height;
+      c.fillStyle = colors[band];
+      c.fillRect(x, (height - tall) / 2, 1, tall);
+    }
+  }
+  return canvas;
 }

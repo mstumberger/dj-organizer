@@ -3,13 +3,13 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use dj_organizer_core::CamelotKey;
-use rayon::prelude::*;
+use dj_organizer_core::{CamelotKey, wave::Column};
 
 use crate::AnalysisError;
 use crate::keys::tag_key;
+use crate::loudness::{self, Loudness};
 use crate::tone;
 
 /// Tempo range half and double readings are folded into.
@@ -81,7 +81,14 @@ pub struct Both {
     pub energy: f64,
     /// From the file's key tag, only to compare with.
     pub tag_key: Option<CamelotKey>,
+    /// The small waveform, see `dj_organizer_core::wave`.
+    pub wave: Vec<Column>,
+    pub loudness: Loudness,
 }
+
+/// Columns of the stored waveform.
+pub const WAVE_COLUMNS: usize = 300;
+pub const WAVE_BYTES: usize = WAVE_COLUMNS * size_of::<Column>();
 
 pub fn analyze_file(path: &Path, range: Range) -> Result<Both, AnalysisError> {
     // A decoder panic on a broken file must not end the whole run.
@@ -97,42 +104,13 @@ pub fn analyze_file(path: &Path, range: Range) -> Result<Both, AnalysisError> {
             }
         }
         both.tag_key = tag_key(path);
+        both.loudness = loudness::measure(path).unwrap_or_default();
         Ok(both)
     }))
     .unwrap_or_else(|_| {
         Err(AnalysisError::Audio(
             "the analyser crashed on this file".into(),
         ))
-    })
-}
-
-/// Calls `each` on this thread with every result, as it arrives.
-pub fn analyze_many(
-    files: Vec<(i64, PathBuf)>,
-    range: Range,
-    threads: usize,
-    mut each: impl FnMut(usize, i64, &Path, Result<Both, AnalysisError>) -> Result<(), AnalysisError>,
-) -> Result<(), AnalysisError> {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .build()
-        .map_err(|e| AnalysisError::Input(e.to_string()))?;
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let send = send;
-            pool.install(|| {
-                files.into_par_iter().for_each(|(id, path)| {
-                    let result = analyze_file(&path, range);
-                    // The receiver only goes away when `each` failed.
-                    let _ = send.send((id, path, result));
-                });
-            });
-        });
-        for (done, (id, path, result)) in receive.into_iter().enumerate() {
-            each(done + 1, id, &path, result)?;
-        }
-        Ok(())
     })
 }
 
@@ -198,6 +176,7 @@ pub fn analyze_samples(
     if samples.iter().all(|s| s.abs() < 1e-4) {
         return Err(AnalysisError::Audio("the file is silent".into()));
     }
+    let wave = dj_organizer_core::wave::of_mono(&samples, rate, WAVE_COLUMNS);
     let key = tone::detect(&samples, rate);
     let stratum = stratum(&samples, rate, range)?;
     let bass = bass_share(&samples, rate);
@@ -227,6 +206,8 @@ pub fn analyze_samples(
         key,
         energy,
         tag_key: None,
+        wave,
+        loudness: Loudness::default(),
     })
 }
 
@@ -346,6 +327,9 @@ mod tests {
             );
             assert_eq!(both.beatgrid.key, "8A".parse().ok(), "{bpm}");
             assert_eq!(both.key.map(|k| k.0), "8A".parse().ok(), "{bpm}");
+            assert_eq!(both.wave.len(), WAVE_COLUMNS);
+            assert!(both.wave.iter().any(|c| c[0] > 100 && c[1] > 60));
+            assert_eq!(both.loudness, Loudness::default(), "no file, no figure");
         }
     }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
-use dj_organizer_analysis::{self as analysis, GridEdit, Range, Track, clean, eval};
+use dj_organizer_analysis::{self as analysis, Expected, GridEdit, Range, Track, clean, eval};
 use dj_organizer_core::rusqlite::{Connection, params};
 use dj_organizer_core::{CamelotKey, Library, MasterLayout};
 use dj_organizer_setbuild::{Length, Options, Slot, build};
@@ -14,12 +14,16 @@ pub enum Command {
         /// Also redo files that already have a result.
         #[arg(long)]
         all: bool,
+        /// Expected tempo, as 145-165. A tempo outside it is kept and noted for review.
+        #[arg(long, value_name = "FROM-TO", value_parser = bpm_range, conflicts_with_all = ["bpm_min", "bpm_max"])]
+        bpm: Option<Expected>,
         #[arg(long, default_value_t = 80.0)]
         bpm_min: f64,
         #[arg(long, default_value_t = 200.0)]
         bpm_max: f64,
-        #[arg(long, default_value_t = 12)]
-        threads: usize,
+        /// Tracks analysed at once. Default: four cores less than there are, as memory allows.
+        #[arg(long)]
+        threads: Option<usize>,
         /// Files or folders; all of the library when none.
         paths: Vec<PathBuf>,
     },
@@ -114,17 +118,18 @@ pub fn run(layout: &MasterLayout, command: Command) -> anyhow::Result<()> {
     match command {
         Command::Analyze {
             all,
+            bpm,
             bpm_min,
             bpm_max,
             threads,
             paths,
         } => {
-            let range = Range {
-                min: bpm_min,
-                max: bpm_max,
-            }
-            .check()?;
-            analyze(open()?.conn(), all, range, threads, &paths)
+            let expected = match bpm {
+                Some(given) => given,
+                None => Expected::new(bpm_min, bpm_max)?,
+            };
+            let threads = threads.unwrap_or_else(analysis::default_workers);
+            analyze(open()?.conn(), all, expected, threads, &paths)
         }
         Command::Review(args) => review(open()?.conn(), &args),
         Command::Grid {
@@ -167,10 +172,19 @@ pub fn run(layout: &MasterLayout, command: Command) -> anyhow::Result<()> {
     }
 }
 
+fn bpm_range(text: &str) -> Result<Expected, String> {
+    let tempo = |t: &str| t.trim().parse::<f64>().ok();
+    let (from, to) = text
+        .split_once('-')
+        .and_then(|(a, b)| Some((tempo(a)?, tempo(b)?)))
+        .ok_or("write it as 145-165")?;
+    Expected::new(from, to).map_err(|e| e.to_string())
+}
+
 fn analyze(
     conn: &Connection,
     all: bool,
-    range: Range,
+    expected: Expected,
     threads: usize,
     paths: &[PathBuf],
 ) -> anyhow::Result<()> {
@@ -188,29 +202,35 @@ fn analyze(
     let total = files.len();
     let (mut done, mut failed) = (0, 0);
     // Each result is saved as it arrives, so an interrupted run keeps what it has.
-    analysis::analyze_many(files, range, threads, |number, id, path, result| {
-        let name = clean(&path.to_string_lossy());
-        match result {
-            Ok(both) => {
-                let found = analysis::combine(&both);
-                analysis::save(conn, id, &found)?;
-                done += 1;
-                println!(
-                    "{number}/{total} {:.2} BPM, {}: {name}",
-                    found.bpm.unwrap_or(0.0),
-                    found.key.map_or("no key".into(), |k| format!(
-                        "{k} ({:.0}% sure)",
-                        found.key_confidence.unwrap_or(0.0) * 100.0
-                    )),
-                );
+    analysis::analyze_many(
+        files,
+        expected.search(),
+        threads,
+        &|| false,
+        |number, id, path, result| {
+            let name = clean(&path.to_string_lossy());
+            match result {
+                Ok(both) => {
+                    let found = analysis::combine(&both, expected);
+                    analysis::save(conn, id, &found)?;
+                    done += 1;
+                    println!(
+                        "{number}/{total} {:.2} BPM, {}: {name}",
+                        found.bpm.unwrap_or(0.0),
+                        found.key.map_or("no key".into(), |k| format!(
+                            "{k} ({:.0}% sure)",
+                            found.key_confidence.unwrap_or(0.0) * 100.0
+                        )),
+                    );
+                }
+                Err(e) => {
+                    failed += 1;
+                    println!("{number}/{total} failed: {name}: {}", clean(&e.to_string()));
+                }
             }
-            Err(e) => {
-                failed += 1;
-                println!("{number}/{total} failed: {name}: {}", clean(&e.to_string()));
-            }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     println!("{done} analysed, {failed} failed");
     Ok(())
 }
@@ -430,6 +450,18 @@ fn evaluate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bpm_ranges_are_read() {
+        assert_eq!(
+            super::bpm_range("145-165").unwrap(),
+            super::Expected::new(145.0, 165.0).unwrap()
+        );
+        assert!(super::bpm_range(" 80 - 200 ").is_ok());
+        for bad in ["145", "165-145", "a-b", "10-20", ""] {
+            assert!(super::bpm_range(bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
 
     #[test]

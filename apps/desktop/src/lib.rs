@@ -2,6 +2,7 @@
 
 mod decks;
 mod dups;
+mod jobs;
 mod library;
 mod playlists;
 mod sets;
@@ -24,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use dj_organizer_core::{
     MasterLayout,
     rusqlite::{Connection, OpenFlags},
@@ -37,16 +38,22 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 pub use dj_organizer_player::{SoundCard, Speaker};
+pub(crate) use jobs::Stop;
 pub use usb::{Disks, System};
 
 const DEFAULT_HOME: &str = "/mnt/wd2tb/DJ";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Progress {
     pub step: String,
     pub done: usize,
     pub total: usize,
     pub message: String,
+    /// A track that has just been analysed, as the table shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<Value>,
+    /// Analyses asked for that have not started.
+    pub waiting: usize,
 }
 
 /// Sends the progress of one step.
@@ -61,16 +68,9 @@ pub(crate) fn counter<'a>(
             step: step.to_owned(),
             done,
             total,
-            message: String::new(),
+            ..Progress::default()
         });
     }
-}
-
-#[derive(Clone, Copy)]
-struct Running {
-    name: &'static str,
-    can_cancel: bool,
-    keeps_window: bool,
 }
 
 #[derive(Default)]
@@ -100,28 +100,12 @@ pub struct App {
     pub(crate) player: Arc<Player>,
     pub(crate) files: Arc<decks::Files>,
     memory: Mutex<Memory>,
-    job: Mutex<Option<Running>>,
+    jobs: Mutex<jobs::Jobs>,
+    /// Stops the scan or the job that runs alone.
     cancel: AtomicBool,
-}
-
-/// Held while a job runs: there is one at a time.
-pub(crate) struct Job<'a>(&'a App);
-
-impl Drop for Job<'_> {
-    fn drop(&mut self) {
-        *locked(&self.0.job) = None;
-    }
-}
-
-/// How a job may be interrupted.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Stop {
-    /// The user can cancel it.
-    Cancel,
-    /// Runs to the end; closing the window is settled at the next start.
-    No,
-    /// Runs to the end and the window stays open.
-    KeepWindow,
+    stop_analysis: AtomicBool,
+    /// Tracks analysed at once, from the cores and the memory free at the start.
+    workers: usize,
 }
 
 struct Cancelled;
@@ -178,8 +162,10 @@ impl App {
                 home,
                 ..Memory::default()
             }),
-            job: Mutex::new(None),
+            jobs: Mutex::default(),
             cancel: AtomicBool::new(false),
+            stop_analysis: AtomicBool::new(false),
+            workers: dj_organizer_analysis::default_workers(),
         }
     }
 
@@ -192,10 +178,6 @@ impl App {
         base.join("dj-organizer/desktop.json")
     }
 
-    pub fn keeps_window_open(&self) -> bool {
-        locked(&self.job).is_some_and(|j| j.keeps_window)
-    }
-
     /// The one entry of the page.
     pub fn dispatch(&self, cmd: &str, a: Value, report: &mut Report) -> Result<Value, String> {
         let result = match cmd {
@@ -204,11 +186,13 @@ impl App {
                 self.memory().notes.clear();
                 Ok(Value::Null)
             }
-            "cancel" => Ok(self.cancel_job()),
+            "cancel" => Ok(self.cancel_job(a["what"].as_str())),
             "folders" => args(a).and_then(|a| self.folders(a)),
             "set_home" => args(a).and_then(|a| self.set_home(a)),
             "scan" => args(a).and_then(|a| self.scan(a, report)),
             "tracks" => args(a).and_then(|a| self.tracks(a)),
+            "track_ids" => args(a).and_then(|a| self.track_ids(a)),
+            "analysis_choices" => self.analysis_choices(),
             "edit_track" => args(a).and_then(|a| self.edit_track(a)),
             "analyze" => args(a).and_then(|a| self.analyze(a, report)),
             "duplicates" => args(a).and_then(|a| self.duplicates(a, report)),
@@ -249,20 +233,6 @@ impl App {
         MasterLayout::new(self.memory().home.clone())
     }
 
-    pub(crate) fn job(&self, name: &'static str, stop: Stop) -> anyhow::Result<Job<'_>> {
-        let mut job = locked(&self.job);
-        if let Some(running) = *job {
-            bail!("{} is still running. Wait for it to end.", running.name);
-        }
-        self.cancel.store(false, Ordering::SeqCst);
-        *job = Some(Running {
-            name,
-            can_cancel: stop == Stop::Cancel,
-            keeps_window: stop == Stop::KeepWindow,
-        });
-        Ok(Job(self))
-    }
-
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
@@ -281,13 +251,6 @@ impl App {
             Err(payload) if (&*payload as &dyn Any).is::<Cancelled>() => None,
             Err(payload) => resume_unwind(payload),
         }
-    }
-
-    fn cancel_job(&self) -> Value {
-        if locked(&self.job).is_some_and(|j| j.can_cancel) {
-            self.cancel.store(true, Ordering::SeqCst);
-        }
-        Value::Null
     }
 
     /// The library for writing: locks it and settles what an interrupted run left.
@@ -336,7 +299,7 @@ impl App {
                 },
             )?;
         }
-        let job = locked(&self.job).map(|j| j.name);
+        let job = self.job_name();
         Ok(json!({
             "home": show_path(layout.root()),
             "home_exists": layout.root().is_dir(),
@@ -348,6 +311,21 @@ impl App {
             "notes": self.memory().notes.iter().map(|n| lines(n)).collect::<Vec<_>>(),
             "problem": problem,
         }))
+    }
+
+    /// Whether the master folder holds music the library knows nothing about.
+    fn worth_scanning(&self) -> anyhow::Result<bool> {
+        let layout = self.layout();
+        if let Some(c) = self.read()?
+            && c.query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))?
+        {
+            return Ok(false);
+        }
+        Ok(dj_organizer_scan::holds_audio(
+            layout.root(),
+            &library::not_scanned(&layout),
+            Duration::from_secs(3),
+        ))
     }
 
     /// Folder names only, for the folder chooser.
@@ -416,7 +394,8 @@ impl App {
             serial: memory.serial,
             ..Memory::default()
         };
-        Ok(json!({"missing": false}))
+        drop(memory);
+        Ok(json!({"missing": false, "offer_scan": self.worth_scanning()?}))
     }
 }
 

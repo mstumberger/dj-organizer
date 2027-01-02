@@ -28,7 +28,7 @@ impl Setup {
         let opt = ScanOptions {
             excluded: vec![self.root().join("_quarantine")],
             mounts,
-            progress: &mut |_, _| {},
+            progress: &mut |_| {},
         };
         scan(&mut self.lib, roots, opt).unwrap()
     }
@@ -244,7 +244,11 @@ fn an_interrupted_scan_goes_on_where_it_stopped() {
         let opt = ScanOptions {
             excluded: vec![],
             mounts: Mounts::read().unwrap(),
-            progress: &mut |done, _| assert!(done < 200, "stop here"),
+            progress: &mut |p| {
+                if let Progress::Reading { done, .. } = p {
+                    assert!(done < 200, "stop here");
+                }
+            },
         };
         scan(&mut s.lib, std::slice::from_ref(&root), opt)
     }));
@@ -252,4 +256,127 @@ fn an_interrupted_scan_goes_on_where_it_stopped() {
     let r = s.scan();
     assert_eq!(r.found, 450);
     assert!(r.unchanged >= 200 && r.read <= 250, "{r:?}");
+}
+
+#[test]
+fn the_walk_reports_also_where_there_is_no_music() {
+    let mut s = Setup::new();
+    for i in 0..30 {
+        s.put(&format!("docs/{i}/notes.txt"), b"x");
+    }
+    s.put("music/a.flac", &flac(1, 200, &[]));
+    let mut calls = Vec::new();
+    let opt = ScanOptions {
+        excluded: vec![],
+        mounts: Mounts::read().unwrap(),
+        progress: &mut |p| {
+            calls.push(match p {
+                Progress::Looking {
+                    folders,
+                    music,
+                    current,
+                } => (true, folders, music, current.to_owned()),
+                Progress::Reading { done, total } => (false, done, total, PathBuf::new()),
+            })
+        },
+    };
+    let root = s.root();
+    scan(&mut s.lib, std::slice::from_ref(&root), opt).unwrap();
+    let looking: Vec<_> = calls.iter().filter(|c| c.0).collect();
+    // The first folder, then the final numbers: a walk this short is told no more often.
+    assert!(looking.len() >= 2 && looking.len() < 6, "{looking:?}");
+    assert_eq!(looking[0].3, root);
+    let last = looking.last().unwrap();
+    assert_eq!((last.1, last.2), (33, 1));
+    assert_eq!(calls.last().map(|c| (c.0, c.1, c.2)), Some((false, 1, 1)));
+}
+
+#[test]
+fn progress_lines_read_well() {
+    let looking = Progress::Looking {
+        folders: 1234,
+        music: 56,
+        current: Path::new("/m"),
+    };
+    assert_eq!(
+        looking.line("/m"),
+        "Looking for music: 1,234 folders, 56 music files, /m"
+    );
+    assert_eq!(thousands(1_000_000), "1,000,000");
+    let reading = Progress::Reading {
+        done: 120,
+        total: 560,
+    };
+    assert_eq!(reading.line(""), "Reading tags: 120 of 560");
+}
+
+#[test]
+fn a_scan_stopped_in_the_walk_changes_nothing() {
+    let mut s = Setup::new();
+    let a = s.put("a.flac", &flac(1, 200, &[]));
+    s.scan();
+    fs::remove_file(&a).unwrap();
+    s.put("b.flac", &flac(2, 200, &[]));
+    let root = s.root();
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let opt = ScanOptions {
+            excluded: vec![],
+            mounts: Mounts::read().unwrap(),
+            progress: &mut |_| panic!("cancel"),
+        };
+        scan(&mut s.lib, std::slice::from_ref(&root), opt)
+    }));
+    assert!(stopped.is_err());
+    let count: i64 = s
+        .lib
+        .conn()
+        .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(s.get::<String>("state", &a), "present");
+    let r = s.scan();
+    assert_eq!((r.found, r.read, r.missing), (1, 1, 1));
+}
+
+#[test]
+fn tool_folders_are_not_entered_unless_picked() {
+    let mut s = Setup::new();
+    s.put("keep.flac", &flac(1, 200, &[]));
+    let inside: Vec<_> = [
+        ".git",
+        "node_modules",
+        "venv",
+        ".venv",
+        "site-packages",
+        "__pycache__",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, d)| s.put(&format!("{d}/x/{i}.flac"), &flac(10 + i as u64, 200, &[])))
+    .collect();
+    assert_eq!(s.scan().found, 1);
+    // A folder the user picks is scanned, also below a tool folder or being one.
+    let picked = s.root().join("node_modules");
+    let r = s.scan_with(std::slice::from_ref(&picked), Mounts::read().unwrap());
+    assert_eq!((r.found, r.read), (1, 1));
+    let r = s.scan();
+    assert_eq!((r.found, r.missing), (1, 0));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(s.get::<String>("state", &inside[1]), "present");
+    fs::remove_file(&inside[1]).unwrap();
+    assert_eq!(s.scan().missing, 1);
+    assert_eq!(s.get::<String>("state", &inside[1]), "missing");
+}
+
+#[test]
+fn music_is_noticed_without_reading_everything() {
+    let s = Setup::new();
+    s.put("node_modules/a.flac", b"x");
+    s.put("docs/a.txt", b"x");
+    let long = Duration::from_secs(10);
+    assert!(!holds_audio(&s.root(), &[], long));
+    s.put("in/a.mp3", b"x");
+    assert!(holds_audio(&s.root(), &[], long));
+    assert!(!holds_audio(&s.root(), &[s.root().join("in")], long));
+    assert!(!holds_audio(&s.root(), &[], Duration::ZERO));
 }
