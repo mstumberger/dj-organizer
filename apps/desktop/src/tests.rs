@@ -311,6 +311,65 @@ fn analyse_fills_bpm_and_keeps_what_the_user_set() {
 }
 
 #[test]
+fn exact_copies_share_one_analysis() {
+    let f = Fixture::new();
+    let song = f.path("music/click.wav");
+    // A tone that rises: one that stays the same repeats itself, as silence does.
+    let beat = f64::from(RATE) * 60.0 / 128.0;
+    let sound = (0..61 * RATE).map(|i| {
+        let (t, click) = (f64::from(i) / f64::from(RATE), f64::from(i) % beat < 200.0);
+        f64::from(u8::from(click)) * 0.8 + 0.1 * (t * (220.0 + t) * std::f64::consts::TAU).sin()
+    });
+    write_wav(&song, &sound.collect::<Vec<_>>());
+    fs::create_dir_all(f.path("music/more")).unwrap();
+    fs::copy(&song, f.path("music/more/first copy.wav")).unwrap();
+    f.ok("scan", json!({"folders": [f.path("music")]}));
+    let done = f.ok("analyze", json!({}));
+    assert_eq!(
+        (&done["done"], &done["total"]),
+        (&json!(2), &json!(2)),
+        "{done}"
+    );
+
+    // Something no analysis would find shows where a result comes from.
+    let db = f.path("DJ/.dj-organizer/library.db");
+    let conn = dj_organizer_core::rusqlite::Connection::open(db).unwrap();
+    conn.execute("UPDATE analysis SET energy = 0.123", [])
+        .unwrap();
+    fs::copy(&song, f.path("music/more/second copy.wav")).unwrap();
+    wav(&f.path("music/other.wav"), 61, 132.0, 2);
+    f.ok("scan", json!({"folders": [f.path("music")]}));
+    let done = f.ok("analyze", json!({}));
+    assert_eq!(
+        (&done["done"], &done["total"]),
+        (&json!(2), &json!(2)),
+        "{done}"
+    );
+    let energy = |name: &str| -> f64 {
+        conn.query_row(
+            "SELECT energy FROM analysis a JOIN files f ON f.id = a.file_id WHERE CAST(f.path AS TEXT) LIKE '%' || ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(energy("second copy.wav"), 0.123);
+    assert_ne!(energy("other.wav"), 0.123);
+    assert_eq!(f.ok("analysis_choices", json!({}))["new"], 0);
+
+    // Asked for by hand, it is analysed itself.
+    let id: i64 = conn
+        .query_row(
+            "SELECT id FROM files WHERE CAST(path AS TEXT) LIKE '%second copy.wav'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.ok("analyze", json!({"ids": [id]}));
+    assert_ne!(energy("second copy.wav"), 0.123);
+}
+
+#[test]
 fn playlists_are_listed_reordered_and_renamed() {
     let f = Fixture::new();
     wav(&f.path("music/set/1 a.wav"), 61, 140.0, 1);
@@ -346,6 +405,195 @@ fn playlists_are_listed_reordered_and_renamed() {
     f.ok("rename_playlist", json!({"id": id, "name": "Friday"}));
     assert!(f.path("DJ/Playlists/Friday.m3u8").is_file());
     assert!(!f.path("DJ/Playlists/set.m3u8").exists());
+}
+
+/// Three tracks in music/, scanned; their ids in the order of their names.
+fn three(f: &Fixture) -> Vec<i64> {
+    for i in 0..3 {
+        wav(&f.path(&format!("music/{i}.wav")), 61, 140.0, i);
+    }
+    f.ok("scan", json!({"folders": [f.path("music")]}));
+    let rows = f.ok("tracks", json!({"sort": "title"}))["rows"].clone();
+    (0..3).map(|i| rows[i]["id"].as_i64().unwrap()).collect()
+}
+
+fn listed(f: &Fixture, id: &Value) -> Vec<i64> {
+    f.ok("playlist", json!({"id": id}))["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_i64().unwrap())
+        .collect()
+}
+
+/// The music files a list file names, in order.
+fn files_in(f: &Fixture, name: &str) -> Vec<String> {
+    let text = fs::read_to_string(f.path(&format!("DJ/Playlists/{name}.m3u8"))).unwrap();
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.rsplit(['/', '\\']).next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn tracks_are_added_to_a_new_or_an_existing_playlist() {
+    let f = Fixture::new();
+    let ids = three(&f);
+    let new = f.ok(
+        "add_to_playlist",
+        json!({"name": "Friday", "ids": [ids[2], ids[0], ids[2]]}),
+    );
+    assert_eq!(
+        (new["added"].as_i64(), new["already"].as_i64()),
+        (Some(2), Some(0))
+    );
+    assert_eq!(
+        (&new["name"], &new["warnings"]),
+        (&json!("Friday"), &json!([]))
+    );
+    assert_eq!(listed(&f, &new["id"]), [ids[2], ids[0]]);
+    assert_eq!(files_in(&f, "Friday"), ["2.wav", "0.wav"]);
+
+    let more = f.ok(
+        "add_to_playlist",
+        json!({"id": new["id"], "ids": [ids[0], ids[1], ids[1]]}),
+    );
+    assert_eq!(
+        (more["added"].as_i64(), more["already"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(listed(&f, &new["id"]), [ids[2], ids[0], ids[1]]);
+    assert_eq!(files_in(&f, "Friday"), ["2.wav", "0.wav", "1.wav"]);
+}
+
+#[test]
+fn a_refused_addition_changes_nothing() {
+    let f = Fixture::new();
+    let ids = three(&f);
+    let id = f.ok(
+        "add_to_playlist",
+        json!({"name": "Friday", "ids": [ids[0]]}),
+    )["id"]
+        .clone();
+    let why = f.refused(
+        "add_to_playlist",
+        json!({"name": "friday", "ids": [ids[1]]}),
+    );
+    assert!(why.contains("already exists"), "{why}");
+    for args in [
+        json!({"ids": [ids[1]]}),
+        json!({"id": id, "name": "Other", "ids": [ids[1]]}),
+        json!({"name": "", "ids": [ids[1]]}),
+        json!({"name": "Other", "ids": []}),
+        json!({"id": 999, "ids": [ids[1]]}),
+    ] {
+        f.refused("add_to_playlist", args);
+    }
+    for args in [
+        json!({"id": id, "ids": [ids[1], 999]}),
+        json!({"name": "Other", "ids": [ids[1], 999]}),
+    ] {
+        let why = f.refused("add_to_playlist", args);
+        assert!(why.contains("not in the library any more"), "{why}");
+    }
+    let lists = f.ok("playlists", Value::Null);
+    assert_eq!(lists.as_array().unwrap().len(), 1);
+    assert_eq!(listed(&f, &id), [ids[0]]);
+}
+
+#[test]
+fn a_track_is_taken_out_of_a_playlist_only() {
+    let f = Fixture::new();
+    let ids = three(&f);
+    let id = f.ok("add_to_playlist", json!({"name": "Friday", "ids": ids}))["id"].clone();
+    for args in [
+        json!({"id": id, "at": 0, "track": ids[1]}),
+        json!({"id": id, "at": 3, "track": ids[1]}),
+        json!({"id": 999, "at": 0, "track": ids[0]}),
+    ] {
+        f.refused("remove_from_playlist", args);
+    }
+    assert_eq!(listed(&f, &id), ids);
+    let done = f.ok(
+        "remove_from_playlist",
+        json!({"id": id, "at": 1, "track": ids[1]}),
+    );
+    assert_eq!(done["warnings"], json!([]));
+    assert_eq!(listed(&f, &id), [ids[0], ids[2]]);
+    assert_eq!(files_in(&f, "Friday"), ["0.wav", "2.wav"]);
+    assert!(f.path("music/1.wav").is_file());
+    assert_eq!(f.ok("state", Value::Null)["tracks"], 3);
+    for track in [ids[0], ids[2]] {
+        f.ok(
+            "remove_from_playlist",
+            json!({"id": id, "at": 0, "track": track}),
+        );
+    }
+    assert!(listed(&f, &id).is_empty());
+    assert!(files_in(&f, "Friday").is_empty());
+}
+
+#[test]
+fn playlists_are_changed_while_an_analysis_and_a_scan_run() {
+    let f = Fixture::new();
+    let ids = three(&f);
+    let mut list = Value::Null;
+    f.app
+        .dispatch("analyze", json!({"ids": [ids[0]]}), &mut |p| {
+            if p.row.is_none() {
+                return;
+            }
+            list = f.ok("add_to_playlist", json!({"name": "Friday", "ids": ids}))["id"].clone();
+            f.ok(
+                "remove_from_playlist",
+                json!({"id": list, "at": 0, "track": ids[0]}),
+            );
+        })
+        .unwrap();
+    assert_eq!(listed(&f, &list), [ids[1], ids[2]]);
+    let _scan = f.app.scan_job().unwrap();
+    f.ok("add_to_playlist", json!({"id": list, "ids": [ids[0]]}));
+    assert_eq!(listed(&f, &list), [ids[1], ids[2], ids[0]]);
+}
+
+#[test]
+fn a_saved_set_stays_one_when_a_track_is_added_or_removed() {
+    let f = Fixture::new();
+    let ids = three(&f);
+    for (i, id) in ids.iter().enumerate() {
+        f.ok(
+            "edit_track",
+            json!({"id": id, "bpm": 140.0 + i as f64, "key": "8A"}),
+        );
+    }
+    let id = f.ok(
+        "save_set",
+        json!({"name": "Night", "ids": [ids[0], ids[1]], "recipe": {"tracks": 2}}),
+    )["id"]
+        .clone();
+    for (cmd, args, now) in [
+        (
+            "add_to_playlist",
+            json!({"id": id, "ids": [ids[2]]}),
+            vec![ids[0], ids[1], ids[2]],
+        ),
+        (
+            "remove_from_playlist",
+            json!({"id": id, "at": 0, "track": ids[0]}),
+            vec![ids[1], ids[2]],
+        ),
+    ] {
+        f.ok(cmd, args);
+        assert_eq!(f.ok("saved_sets", Value::Null)[0]["id"], id);
+        let set = f.ok("open_set", json!({"id": id}));
+        let slots: Vec<i64> = set["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(slots, now);
+    }
 }
 
 #[test]
@@ -973,4 +1221,112 @@ fn above_the_drives_is_their_list() {
     }
     let shown = f.ok("folders", json!({"path": f.path("music")}));
     assert!(!shown.to_string().contains("?"), "{shown}");
+}
+
+/// Two scanned tracks, "one" before "two" in the list, and an empty folder `out`.
+fn two_to_copy() -> (Fixture, Vec<i64>) {
+    let f = Fixture::new();
+    wav(&f.path("music/one.wav"), 61, 140.0, 1);
+    wav(&f.path("music/two.wav"), 61, 140.0, 2);
+    fs::create_dir(f.path("out")).unwrap();
+    f.ok("scan", json!({"folders": [f.path("music")]}));
+    let ids = serde_json::from_value(f.ok("track_ids", json!({}))).unwrap();
+    (f, ids)
+}
+
+fn copy_args(f: &Fixture, ids: &[i64]) -> Value {
+    json!({
+        "ids": ids, "name": "Friday", "to": f.path("out"),
+        "rekordbox": true, "numbered": true, "there": null,
+    })
+}
+
+#[test]
+fn export_files_writes_the_folder_in_the_order_asked() {
+    let (f, ids) = two_to_copy();
+    let before = files_below(&f.path("music"));
+    let asked = [ids[1], ids[0], 999, ids[1]];
+    let done = f.ok("export_files", copy_args(&f, &asked));
+    let folder = f.path("out/Friday");
+    assert_eq!(done["folder"], crate::show_path(&folder));
+    assert_eq!(done["files"], 2);
+    assert_eq!(done["left"][0]["name"], "track 999");
+    assert_eq!(done["list"], crate::show_path(&folder.join("Friday.m3u8")));
+    let list = fs::read_to_string(folder.join("Friday.m3u8")).unwrap();
+    assert_eq!(
+        list,
+        "#EXTM3U\n#EXTINF:61,two\n01 - two.wav\n#EXTINF:61,one\n02 - one.wav\n\
+         #EXTINF:61,two\n01 - two.wav\n"
+    );
+    assert_eq!(files_below(&f.path("music")), before);
+    // The copies are the files as they are: no analysis goes with them.
+    assert_eq!(fs::read(folder.join("01 - two.wav")).unwrap(), before[1].1);
+}
+
+#[test]
+fn export_files_refuses_what_the_page_may_not_ask() {
+    let (f, ids) = two_to_copy();
+    let ask = |key: &str, value: Value| {
+        let mut args = copy_args(&f, &ids);
+        args[key] = value;
+        f.refused("export_files", args)
+    };
+    ask("ids", json!([]));
+    ask("ids", json!([-5, 999]));
+    ask("to", json!("out"));
+    ask("to", json!(f.path("out/nowhere")));
+    ask("to", json!(f.path("DJ/.dj-organizer")));
+    ask("there", json!("E:\\a\n#b"));
+    assert!(files_below(&f.path("out")).is_empty());
+    let mut args = copy_args(&f, &ids);
+    args["name"] = json!("../../up/\nx");
+    let done = f.ok("export_files", args);
+    assert_eq!(done["folder"], crate::show_path(&f.path("out/_._.._up_x")));
+}
+
+#[test]
+fn export_files_runs_beside_a_scan_and_refuses_beside_the_rest() {
+    let (f, ids) = two_to_copy();
+    let args = copy_args(&f, &ids);
+    {
+        let _scan = f.app.scan_job().unwrap();
+        f.ok("export_files", args.clone());
+    }
+    {
+        let _other = f.app.job("Moving files", Stop::No).unwrap();
+        let why = f.refused("export_files", args.clone());
+        assert!(why.contains("Moving files is still running"), "{why}");
+    }
+    let mut asked = false;
+    f.app
+        .dispatch("export_files", args.clone(), &mut |_| {
+            asked = true;
+            // What moves files or writes a stick waits for the copies; a second copy too.
+            for (cmd, a) in [("plan", json!({})), ("export_files", args.clone())] {
+                let why = f.refused(cmd, a);
+                assert!(why.contains("Copying files is still running"), "{why}");
+            }
+            assert!(f.app.keeps_window_open());
+        })
+        .unwrap();
+    assert!(asked);
+}
+
+#[test]
+fn export_files_is_stopped_by_its_own_cancel_only() {
+    let (f, ids) = two_to_copy();
+    let stop = |what: &str| {
+        f.app
+            .dispatch("export_files", copy_args(&f, &ids), &mut |p| {
+                if p.done == 1 {
+                    f.ok("cancel", json!({"what": what}));
+                }
+            })
+            .unwrap()
+    };
+    assert_eq!(stop("files"), json!({"cancelled": true}));
+    assert!(files_below(&f.path("out")).is_empty());
+    assert!(!f.path("out/Friday").exists());
+    assert_eq!(stop("scan")["files"], 2);
+    assert_eq!(stop("analyze")["files"], 2);
 }

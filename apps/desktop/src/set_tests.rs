@@ -361,7 +361,7 @@ fn a_track_without_a_title_is_shown_by_a_name_made_from_its_file() {
         .conn()
         .execute(
             "UPDATE files SET path = CAST('/nowhere/' || id || '/DYEN - Breakdown [www.slider.kz].mp3' AS BLOB),
-                              artist = NULL, title = NULL",
+                              artist = NULL, title = NULL, duration_ms = 200000 + id * 5000",
             [],
         )
         .unwrap();
@@ -971,4 +971,195 @@ fn a_steady_rise_says_which_line_it_follows() {
     let drawn =
         json!({"tracks": 5, "wish": {"bpm": [{"at": 0, "value": 141}, {"at": 1, "value": 148}]}});
     assert_eq!(f.ok("build_set", drawn)["line"], Value::Null);
+}
+
+#[test]
+fn a_set_is_built_around_picked_tracks_from_anywhere() {
+    let f = Fixture::new();
+    f.library(300);
+    let tag = f.tag("Schranz", &(1..=200).collect::<Vec<_>>());
+    f.db()
+        .conn()
+        .execute(
+            "UPDATE analysis SET key_confidence = 0.01 WHERE file_id = 230",
+            [],
+        )
+        .unwrap();
+    // Outside the sources, with an unsure key, removed, and used in the last tries.
+    let around = [250, 230, 15, 40];
+    let mut recipe = json!({
+        "tracks": 20,
+        "sources": {"tags": [tag]},
+        "trusted_keys": true,
+        "around": around,
+        "removed": [15],
+        "tired": [40, 40, 40],
+    });
+    let seen = f.ok("set_sources", recipe.clone());
+    let rows = seen["around"].as_array().unwrap();
+    let asked: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    assert_eq!(asked, around);
+    assert_eq!(
+        (&rows[0]["artist"], &rows[0]["title"], &rows[0]["file"]),
+        (&json!("Artist 250"), &json!("Title 250"), &json!("250.mp3"))
+    );
+    assert_eq!(
+        (&rows[0]["bpm"], &rows[0]["key"]),
+        (&json!(145.0), &json!("11A"))
+    );
+    assert!(rows.iter().all(|r| r["usable"] == true && r["why"] == ""));
+
+    let first = f.ok("build_set", recipe.clone());
+    let set = ids(&first);
+    assert!(around.iter().all(|id| set.contains(id)), "{set:?}");
+    assert!(
+        first["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["problem"] == "")
+    );
+    assert!(set.iter().all(|id| *id <= 200 || around.contains(id)));
+
+    // The others are changed: one kept in its place, the picked ones stay in.
+    recipe["seed"] = json!(3);
+    recipe["tired"] = json!(set);
+    recipe["locks"] = json!([{"position": 1, "id": set[0]}]);
+    let new = ids(&f.ok("build_set", recipe));
+    assert!(around.iter().all(|id| new.contains(id)) && new[0] == set[0]);
+    assert_ne!(new, set);
+}
+
+#[test]
+fn a_picked_track_that_cannot_be_used_is_named() {
+    let f = Fixture::new();
+    f.library(100);
+    for sql in [
+        "UPDATE analysis SET key = NULL WHERE file_id = 7",
+        "UPDATE files SET state = 'missing' WHERE id = 8",
+    ] {
+        f.db().conn().execute(sql, []).unwrap();
+    }
+    let seen = f.ok("set_sources", json!({"around": [8, 7, 999, 5, 7]}));
+    let rows: Vec<(i64, bool, &str)> = seen["around"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["id"].as_i64().unwrap(),
+                r["usable"].as_bool().unwrap(),
+                r["why"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let gone = "It is not in the library any more.";
+    let raw = "It has no BPM and key yet. Analyse it in the Library.";
+    assert_eq!(
+        rows,
+        [
+            (8, false, gone),
+            (7, false, raw),
+            (999, false, gone),
+            (5, true, "")
+        ]
+    );
+    assert_eq!(seen["around"][0]["title"], "Title 8");
+    let refused = |id: i64| f.refused("build_set", json!({"tracks": 8, "around": [5, id]}));
+    let why = refused(7);
+    assert!(
+        why.contains("Artist 7 - Title 7") && why.contains(raw),
+        "{why}"
+    );
+    let why = refused(8);
+    assert!(
+        why.contains("Artist 8 - Title 8") && why.contains(gone),
+        "{why}"
+    );
+    assert!(refused(999).contains(gone));
+    let many: Vec<i64> = (1..=101).collect();
+    assert!(
+        f.refused("build_set", json!({"tracks": 8, "around": many}))
+            .contains("at most 100")
+    );
+}
+
+#[test]
+fn picked_tracks_without_a_common_set_come_with_ways_out() {
+    let f = Fixture::new();
+    f.library(120);
+    // 3 has 140.3 BPM.
+    let recipe = json!({"tracks": 10, "start_bpm": 145, "around": [3, 80]});
+    let made = f.ok("build_set", recipe.clone());
+    let blocked = &made["blocked"];
+    assert_eq!(
+        (&blocked["from"], &blocked["to"], &blocked["around"]),
+        (&Value::Null, &Value::Null, &json!(true))
+    );
+    let why = made["why"].as_str().unwrap();
+    assert!(
+        why.contains("Artist 3 - Title 3") && why.contains("140.3"),
+        "{why}"
+    );
+    let fixes = blocked["fixes"].as_array().unwrap();
+    let release = fixes.iter().find(|x| x["release"] == json!([3])).unwrap();
+    assert_eq!(release["label"], "Build it without Artist 3 - Title 3");
+    assert!(fixes.iter().any(|x| x["bpm"] == true && x["label"] != ""));
+    // Each of them, applied as the page does it.
+    for fix in fixes {
+        let mut again = recipe.clone();
+        if fix["bpm"] == true {
+            again["start_bpm"] = Value::Null;
+        } else if let Some(ids) = fix["release"].as_array() {
+            let left = [3, 80].into_iter().filter(|id| !ids.contains(&json!(id)));
+            again["around"] = json!(left.collect::<Vec<i64>>());
+        } else {
+            for key in ["max_step", "tracks"] {
+                if !fix[key].is_null() {
+                    again[key] = fix[key].clone();
+                }
+            }
+        }
+        assert!(f.ok("build_set", again)["slots"].is_array(), "{fix}");
+    }
+
+    let made = f.ok("build_set", json!({"tracks": 3, "around": [1, 2, 3, 4, 5]}));
+    assert_eq!(made["why"], "Picked tracks: 5. Free places in the set: 3.");
+}
+
+#[test]
+fn picked_tracks_are_saved_with_the_set_and_are_not_kept_in_place() {
+    let f = Fixture::new();
+    f.library(200);
+    let recipe = json!({"tracks": 10, "around": [30, 60, 90]});
+    let set = ids(&f.ok("build_set", recipe.clone()));
+    // 60 is taken out by hand before saving.
+    let left: Vec<i64> = set.iter().copied().filter(|id| *id != 60).collect();
+    let saved = f.ok(
+        "save_set",
+        json!({"name": "Around", "ids": left, "recipe": recipe}),
+    );
+    let open = f.ok("open_set", json!({"id": saved["id"]}));
+    assert_eq!(open["recipe"]["around"], json!([30, 90]));
+    assert_eq!(open["recipe"]["locks"], json!([]));
+    f.db()
+        .conn()
+        .execute("UPDATE files SET state = 'missing' WHERE id = 90", [])
+        .unwrap();
+    let open = f.ok("open_set", json!({"id": saved["id"]}));
+    assert_eq!(open["recipe"]["around"], json!([30]));
+
+    // A recipe from before there were picked tracks.
+    let old = r#"{"tracks":9,"max_step":3.0,"locks":[],"seed":4}"#;
+    let changed = f
+        .db()
+        .conn()
+        .execute("UPDATE set_recipes SET recipe = ?1", [old])
+        .unwrap();
+    assert_eq!(changed, 1);
+    let open = f.ok("open_set", json!({"id": saved["id"]}));
+    assert_eq!(
+        (&open["recipe"]["around"], &open["recipe"]["seed"]),
+        (&json!([]), &json!(4))
+    );
 }

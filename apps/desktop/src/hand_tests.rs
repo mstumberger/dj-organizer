@@ -457,7 +457,7 @@ fn the_choices_are_remembered_and_checked() {
     let first = f.ok("mixer_choices", json!({}));
     assert_eq!(
         first,
-        json!({"beats": 32, "seconds": 8.0, "hold": 0.5, "bass_swap": true, "bands": true, "linked": true, "moves": 0.25})
+        json!({"beats": 32, "seconds": 8.0, "hold": 0.5, "bass_swap": true, "curve": 0.5, "bands": true, "linked": true, "moves": 0.25})
     );
     f.ok(
         "mixer_choices",

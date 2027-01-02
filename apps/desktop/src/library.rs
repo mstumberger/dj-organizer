@@ -18,13 +18,18 @@ use dj_organizer_core::{
     shown_name,
 };
 use dj_organizer_scan::{
-    self as scan, ScanOptions,
+    self as scan, ScanOptions, copies,
     files::{Mounts, bytes_path},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{App, Progress, Report, cues, lines, locked, show_path};
+use crate::{
+    App, Progress, Report, cues, lines, locked,
+    same::{Same, looking},
+    show_path,
+    styles::Styles,
+};
 
 #[derive(Deserialize)]
 pub(crate) struct ScanArgs {
@@ -37,6 +42,10 @@ pub(crate) struct TracksArgs {
     search: String,
     /// Only tracks with a note to check: "any", "key", "grid" or "bpm". Empty: all.
     review: String,
+    /// Only tracks of this style, ranked among each other. Empty: all.
+    style: String,
+    /// One row for all copies of a track.
+    once: bool,
     sort: String,
     descending: bool,
     offset: usize,
@@ -48,6 +57,8 @@ impl Default for TracksArgs {
         Self {
             search: String::new(),
             review: String::new(),
+            style: String::new(),
+            once: false,
             sort: "artist".into(),
             descending: false,
             offset: 0,
@@ -114,6 +125,11 @@ impl Request {
         self.ids.is_empty() && self.folder.is_none() && !self.all
     }
 
+    /// Tracks that were chosen themselves, or asked for once more, are always analysed.
+    fn shares(&self) -> bool {
+        self.ids.is_empty() && !self.all
+    }
+
     fn files(&self, conn: &Connection) -> anyhow::Result<Vec<(i64, PathBuf)>> {
         let folder = match self.folder {
             Some(id) => vec![folder_of(conn, id)?],
@@ -173,7 +189,7 @@ pub(crate) struct Row {
     pub key_source: Option<&'static str>,
     /// The analysis is not sure of the key: check it by ear.
     pub guess: bool,
-    /// 1 to 10 among the analysed tracks.
+    /// 1 to 10 among the tracks of its style, see [`Styles::power`]; only for the table.
     pub energy: Option<i64>,
     pub first_beat_ms: Option<f64>,
     pub review: Option<String>,
@@ -185,9 +201,7 @@ pub(crate) struct Row {
 }
 
 const ROWS: &str = "SELECT f.id, f.path, f.artist, f.title, f.duration_ms, a.bpm, a.key,
-    CASE WHEN a.energy IS NOT NULL THEN
-        1 + CAST(round(9 * percent_rank() OVER (PARTITION BY a.energy IS NULL ORDER BY a.energy)) AS INTEGER)
-    END,
+    NULL,
     a.first_beat_ms, a.review_reason, coalesce(a.grid_manual OR a.key_manual, 0), a.key_source,
     a.key_confidence, coalesce(a.engine, '')
     FROM files f LEFT JOIN analysis a ON a.file_id = f.id
@@ -239,19 +253,7 @@ fn row(conn: &Connection, id: i64) -> anyhow::Result<Option<Row>> {
         return Ok(None);
     };
     let mut row = row?;
-    // Alone in the query, the track has no rank: counted the way percent_rank does.
-    if row.energy.is_some() {
-        let (below, all): (i64, i64) = conn.query_row(
-            "SELECT count(*) FILTER (WHERE a.energy < (SELECT energy FROM analysis WHERE file_id = ?1)),
-                    count(*)
-             FROM files f JOIN analysis a ON a.file_id = f.id
-             WHERE f.state = 'present' AND f.skip_reason IS NULL AND a.energy IS NOT NULL",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let rank = below as f64 / (all - 1).max(1) as f64;
-        row.energy = Some(1 + (9.0 * rank).round() as i64);
-    }
+    row.energy = Styles::read(conn)?.power(conn, "")?.remove(&id);
     add_waves(conn, std::slice::from_mut(&mut row))?;
     add_cues(conn, std::slice::from_mut(&mut row))?;
     Ok(Some(row))
@@ -403,6 +405,13 @@ impl App {
         Ok(json!({"total": total, "rows": page}))
     }
 
+    pub(crate) fn styles(&self) -> anyhow::Result<Value> {
+        match self.read()? {
+            Some(conn) => Ok(Styles::read(&conn)?.list()),
+            None => Ok(json!([])),
+        }
+    }
+
     /// Every track the table lists, in its order; for selecting rows that are not loaded.
     pub(crate) fn track_ids(&self, a: TracksArgs) -> anyhow::Result<Value> {
         let ids: Vec<i64> = match self.read()? {
@@ -488,6 +497,105 @@ impl App {
         Ok(json!(row(conn, a.id)?))
     }
 
+    fn mark_copies(
+        &self,
+        conn: &Connection,
+        request: &Request,
+        files: &[(i64, PathBuf)],
+        report: &mut Report,
+    ) -> anyhow::Result<()> {
+        if !request.shares() {
+            return Ok(());
+        }
+        let ids = files.iter().map(|f| f.0).collect();
+        copies::mark(
+            conn,
+            Some(&ids),
+            &|| self.stop_analysis.load(SeqCst),
+            &|| self.let_edits_first(),
+            &mut |done, total| {
+                report(Progress {
+                    waiting: self.waiting(),
+                    ..looking(done, total)
+                });
+            },
+        )
+    }
+
+    /// Exact copies of analysed tracks take over the result and leave `files`. Of several copies
+    /// without one the first stays; the others are given back, for when it is done.
+    fn share(
+        &self,
+        conn: &Connection,
+        request: &Request,
+        files: &mut Vec<(i64, PathBuf)>,
+        done: &mut usize,
+    ) -> anyhow::Result<Vec<(i64, PathBuf)>> {
+        let mut later = Vec::new();
+        if !request.shares() {
+            return Ok(later);
+        }
+        let marks = copies::marks(conn)?;
+        let open: HashSet<i64> = analysis::targets(conn, false, &[])?
+            .0
+            .into_iter()
+            .map(|f| f.0)
+            .collect();
+        let range = request.expected.search();
+        let mut results: HashMap<&[u8], i64> = HashMap::new();
+        for t in analysis::load_tracks(conn, None)? {
+            // Another range was expected then.
+            let fits = t.bpm.is_some_and(|b| (range.min..=range.max).contains(&b));
+            if let Some(mark) = marks.get(&t.id)
+                && fits
+                && !open.contains(&t.id)
+            {
+                results.entry(mark).or_insert(t.id);
+            }
+        }
+        let mut first = HashSet::new();
+        for file in std::mem::take(files) {
+            let Some(mark) = marks.get(&file.0).map(Vec::as_slice) else {
+                files.push(file);
+                continue;
+            };
+            if self.stop_analysis.load(SeqCst) {
+                files.push(file);
+            } else if let Some(&from) = results.get(mark) {
+                self.let_edits_first();
+                if analysis::copy(conn, from, file.0)? {
+                    *done += 1;
+                    self.tell_decks(conn, file.0)?;
+                } else {
+                    files.push(file);
+                }
+            } else if first.insert(mark) {
+                files.push(file);
+            } else {
+                later.push(file);
+            }
+        }
+        Ok(later)
+    }
+
+    /// A track on a deck gets its new grid and cues.
+    fn tell_decks(&self, conn: &Connection, id: i64) -> Result<(), AnalysisError> {
+        let db = self.layout().database();
+        let found = conn
+            .query_row(
+                "SELECT bpm, first_beat_ms FROM analysis
+                 WHERE file_id = ?1 AND NOT grid_manual
+                     AND bpm IS NOT NULL AND first_beat_ms IS NOT NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        self.desk.analysed(&db, id, found);
+        let new = cues::stored(conn, id);
+        locked(&self.desk.cues).renewed(&db, id, new);
+        Ok(())
+    }
+
     pub(crate) fn analyze(&self, a: AnalyzeArgs, report: &mut Report) -> anyhow::Result<Value> {
         let request = Request::new(a)?;
         let (job, mut request) = match self.analysis_job(request)? {
@@ -496,18 +604,24 @@ impl App {
         };
         let lib = self.job_library()?;
         let conn = lib.conn();
-        let db = self.layout().database();
         let started = Instant::now();
         let (mut done, mut total, mut failed) = (0, 0, Vec::new());
         let mut cancelled = false;
         // Tried in this run: a track that fails is not tried again as a new one.
         let mut tried = HashSet::new();
+        let mut counted = 0;
         loop {
             let mut files = request.files(conn)?;
+            self.mark_copies(conn, &request, &files, report)?;
             while !files.is_empty() {
-                total += files.len();
+                // What is left of a round was counted before.
+                total += files.len() - std::mem::take(&mut counted);
                 tried.extend(files.iter().map(|f| f.0));
-                let workers = self.workers;
+                let workers = self.workers.load(SeqCst);
+                // Another number of tracks at once ends this round early; the next one has the rest.
+                let changed = || self.workers.load(SeqCst) != workers;
+                let mut ended = HashSet::new();
+                let later = self.share(conn, &request, &mut files, &mut done)?;
                 report(Progress {
                     step: "Analysing".into(),
                     done: done + failed.len(),
@@ -516,15 +630,17 @@ impl App {
                     ..Progress::default()
                 });
                 analysis::analyze_many(
-                    files,
+                    files.clone(),
                     request.expected.search(),
                     workers,
-                    &|| self.stop_analysis.load(SeqCst),
+                    &|| self.stop_analysis.load(SeqCst) || changed(),
                     |_, id, path, result| {
+                        ended.insert(id);
                         let name = show_path(path);
                         let mut finished = None;
                         match result {
                             Ok(both) => {
+                                self.let_edits_first();
                                 analysis::save(
                                     conn,
                                     id,
@@ -533,18 +649,7 @@ impl App {
                                 done += 1;
                                 finished = row(conn, id)
                                     .map_err(|e| AnalysisError::Input(e.to_string()))?;
-                                let found = conn
-                                    .query_row(
-                                        "SELECT bpm, first_beat_ms FROM analysis
-                                         WHERE file_id = ?1 AND NOT grid_manual
-                                             AND bpm IS NOT NULL AND first_beat_ms IS NOT NULL",
-                                        [id],
-                                        |r| Ok((r.get(0)?, r.get(1)?)),
-                                    )
-                                    .optional()?;
-                                self.desk.analysed(&db, id, found);
-                                let new = cues::stored(conn, id);
-                                locked(&self.desk.cues).renewed(&db, id, new);
+                                self.tell_decks(conn, id)?;
                             }
                             Err(e) => {
                                 failed.push(json!({"file": name, "why": lines(&e.to_string())}));
@@ -567,11 +672,18 @@ impl App {
                         Ok::<(), AnalysisError>(())
                     },
                 )?;
+                files.retain(|f| !ended.contains(&f.0));
+                files.extend(later);
+                if !files.is_empty() && !self.stop_analysis.load(SeqCst) {
+                    counted = files.len();
+                    continue;
+                }
                 if self.stop_analysis.load(SeqCst) || !request.takes_new_ones() {
                     break;
                 }
                 files = request.files(conn)?;
                 files.retain(|f| !tried.contains(&f.0));
+                self.mark_copies(conn, &request, &files, report)?;
             }
             cancelled |= self.stop_analysis.load(SeqCst);
             match self.next_request(&job) {
@@ -592,9 +704,17 @@ impl App {
 /// The rows the table lists, filtered and in order.
 fn matching(conn: &Connection, a: &TracksArgs) -> anyhow::Result<Vec<Row>> {
     let mut all = rows(conn)?;
+    let same = if a.once {
+        Some(Same::read(conn)?)
+    } else {
+        None
+    };
+    let styles = Styles::read(conn)?;
+    let mut power = styles.power(conn, &a.style)?;
     let words: Vec<String> = a.search.split_whitespace().map(str::to_lowercase).collect();
-    all.retain(|r| {
-        if !to_check(r, &a.review) {
+    all.retain_mut(|r| {
+        r.energy = power.remove(&r.id);
+        if !to_check(r, &a.review) || !a.style.is_empty() && !styles.has(r.id, &a.style) {
             return false;
         }
         let text = format!(
@@ -608,6 +728,16 @@ fn matching(conn: &Connection, a: &TracksArgs) -> anyhow::Result<Vec<Row>> {
         .to_lowercase();
         words.iter().all(|w| text.contains(w))
     });
+    if let Some(same) = same {
+        // The copy that is shown: a corrected one, else an analysed one, else the first.
+        let worth = |r: &Row| (!r.manual, r.bpm.is_none(), r.id);
+        let mut best: HashMap<i64, (bool, bool, i64)> = HashMap::new();
+        for r in &all {
+            let one = best.entry(same.track(r.id)).or_insert(worth(r));
+            *one = (*one).min(worth(r));
+        }
+        all.retain(|r| best[&same.track(r.id)].2 == r.id);
+    }
     sort(&mut all, &a.sort, a.descending);
     Ok(all)
 }

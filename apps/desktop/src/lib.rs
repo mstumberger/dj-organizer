@@ -1,5 +1,6 @@
 //! dj-organizer window: every decision is made here or in the crates, the page only asks.
 
+mod copies;
 mod cues;
 mod decks;
 mod desk;
@@ -9,10 +10,12 @@ mod hands;
 mod jobs;
 mod library;
 mod playlists;
+mod same;
 mod setlists;
 mod sets;
 mod setsearch;
 mod settings;
+mod styles;
 mod tags;
 mod updates;
 mod usb;
@@ -37,7 +40,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -132,9 +135,20 @@ pub struct App {
     /// The tracks of the open search box of the set builder.
     finder: Mutex<Option<setsearch::Finder>>,
     stop_analysis: AtomicBool,
+    stop_copy: AtomicBool,
     updates: updates::Updates,
-    /// Tracks analysed at once, from the cores and the memory free at the start.
-    workers: usize,
+    /// The most tracks analysed at once, from the cores and the memory free at the start.
+    most_workers: usize,
+    /// Tracks analysed at once; the user can change it while an analysis runs.
+    workers: AtomicUsize,
+}
+
+/// How many tracks are analysed at once, in desktop.json.
+const AT_ONCE: &str = "analyse_at_once";
+
+#[derive(Deserialize)]
+struct AtOnce {
+    tracks: usize,
 }
 
 struct Cancelled;
@@ -183,6 +197,11 @@ impl App {
             .or(saved)
             .unwrap_or_else(default_home);
         let player = Arc::new(Player::new(speaker));
+        let most_workers = dj_organizer_analysis::default_workers();
+        let workers = settings::load(&config, AT_ONCE)
+            .and_then(|v| v.as_u64())
+            .map_or(most_workers.div_ceil(2), |n| n as usize)
+            .clamp(1, most_workers);
         let dir = config.parent().unwrap_or(Path::new("")).to_owned();
         Self {
             config,
@@ -200,8 +219,10 @@ impl App {
             searches: AtomicU64::new(0),
             finder: Mutex::default(),
             stop_analysis: AtomicBool::new(false),
+            stop_copy: AtomicBool::new(false),
             updates: updates::Updates::default(),
-            workers: dj_organizer_analysis::default_workers(),
+            most_workers,
+            workers: AtomicUsize::new(workers),
         }
     }
 
@@ -234,9 +255,13 @@ impl App {
             "set_home" => args(a).and_then(|a| self.set_home(a)),
             "scan" => args(a).and_then(|a| self.scan(a, report)),
             "tracks" => args(a).and_then(|a| self.tracks(a)),
+            "styles" => self.styles(),
+            "find_copies" => self.find_copies(report),
+            "one_of_each" => args(a).and_then(|a| self.one_of_each(a)),
             "track_ids" => args(a).and_then(|a| self.track_ids(a)),
             "analysis_choices" => self.analysis_choices(),
             "edit_track" => args(a).and_then(|a| self.edit_track(a)),
+            "analyse_at_once" => args(a).and_then(|a| self.analyse_at_once(a)),
             "analyze" => args(a).and_then(|a| self.analyze(a, report)),
             "duplicates" => args(a).and_then(|a| self.duplicates(a, report)),
             "plan" => args(a).and_then(|a| self.plan(a, report)),
@@ -249,6 +274,8 @@ impl App {
             "import_playlists" => args(a).and_then(|a| self.import_playlists(a)),
             "rename_playlist" => args(a).and_then(|a| self.rename_playlist(a)),
             "move_track" => args(a).and_then(|a| self.move_track(a)),
+            "add_to_playlist" => args(a).and_then(|a| self.add_to_playlist(a)),
+            "remove_from_playlist" => args(a).and_then(|a| self.remove_from_playlist(a)),
             "build_set" => args(a).and_then(|a| self.build_set(a)),
             "save_set" => args(a).and_then(|a| self.save_set(a)),
             "set_sources" => args(a).and_then(|a| self.set_sources(a)),
@@ -284,11 +311,13 @@ impl App {
             "player" => Ok(self.player_view()),
             "player_stop" => Ok(self.player_stop()),
             "mix_start" => args(a).and_then(|a| self.mix_start(a)),
+            "mix_leave" => Ok(self.mix_leave()),
             "mix_step" => args(a).and_then(|a| self.mix_step(a)),
             "usb_drives" => self.usb_drives(),
             "format" => args(a).and_then(|a| self.format(a, report)),
             "eject" => args(a).and_then(|a| self.eject(a, report)),
             "export" => args(a).and_then(|a| self.export(a, report)),
+            "export_files" => args(a).and_then(|a| self.export_files(a, report)),
             "update" => Ok(self.update_view()),
             "update_seen" => Ok(self.update_seen()),
             "update_auto" => args(a).and_then(|a| self.update_auto(a)),
@@ -351,6 +380,14 @@ impl App {
         read_only(&self.layout().database())
     }
 
+    /// Takes effect at once, also for the analysis that runs.
+    fn analyse_at_once(&self, a: AtOnce) -> anyhow::Result<Value> {
+        let n = a.tracks.clamp(1, self.most_workers);
+        self.workers.store(n, Ordering::SeqCst);
+        settings::save(&self.config, AT_ONCE, json!(n)).context("the choice could not be saved")?;
+        Ok(json!(n))
+    }
+
     fn state(&self) -> anyhow::Result<Value> {
         let layout = self.layout();
         let settle = !self.memory().settled && layout.database().is_file();
@@ -380,6 +417,8 @@ impl App {
         let job = self.job_name();
         Ok(json!({
             "home": show_path(layout.root()),
+            "at_once": self.workers.load(Ordering::SeqCst),
+            "most_at_once": self.most_workers,
             "home_exists": layout.root().is_dir(),
             "tracks": counts.0,
             "review": counts.1,

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     App, locked,
+    same::Same,
     sets::{Recipe, candidate, shown, track_row},
     show_path,
 };
@@ -64,6 +65,8 @@ struct Entry {
     /// Its place in the set, from 1.
     at: Option<usize>,
     usable: bool,
+    /// Place in the set, from 1, of another file of this track.
+    copy_at: Option<usize>,
 }
 
 impl Entry {
@@ -99,7 +102,11 @@ impl Entry {
             row["next"] = json!(f.next);
         }
         let mut why: Vec<String> = Vec::new();
-        if !self.usable {
+        if let Some(at) = self.copy_at {
+            why.push(format!(
+                "the same track is already in the set at place {at}"
+            ));
+        } else if !self.usable {
             why.push("no BPM and key yet, analyse it first".into());
         }
         if let Some(at) = self.at {
@@ -148,7 +155,10 @@ fn entries(app: &App, a: &SearchArgs) -> anyhow::Result<Vec<Entry>> {
     let mut pool = Vec::new();
     let mut beside = HashSet::new();
     let removed: HashSet<i64> = a.recipe.removed.iter().copied().collect();
-    for track in analysis::load_tracks(&conn, None)? {
+    let tracks = analysis::load_tracks(&conn, None)?;
+    let same = Same::of(&conn, &tracks)?;
+    let there: HashMap<i64, usize> = at.iter().map(|(id, &i)| (same.track(*id), i)).collect();
+    for track in tracks {
         let ready = candidate(&track);
         let at = at.get(&track.id).copied();
         let why = match filter.out(track.id) {
@@ -160,7 +170,12 @@ fn entries(app: &App, a: &SearchArgs) -> anyhow::Result<Vec<Entry>> {
             None if removed.contains(&track.id) => Some("you removed it from this set"),
             None => None,
         };
-        if why.is_some() {
+        // A track may be replaced by another file of it.
+        let copy_at = there
+            .get(&same.track(track.id))
+            .copied()
+            .filter(|&i| at.is_none() && !(matches!(a.place, Place::Replace) && i == a.position));
+        if why.is_some() || copy_at.is_some() {
             beside.insert(track.id);
         }
         let file = track.path.file_name().map(|n| show_path(n.as_ref()));
@@ -169,7 +184,8 @@ fn entries(app: &App, a: &SearchArgs) -> anyhow::Result<Vec<Entry>> {
             fit: None,
             outside: why,
             at,
-            usable: ready.is_some(),
+            usable: ready.is_some() && copy_at.is_none(),
+            copy_at,
             track,
         };
         pool.extend(ready);
