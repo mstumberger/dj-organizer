@@ -1,11 +1,14 @@
 import { app, ask, call, chooseFolder, chooseHome, confirm, dialog, message, trackName } from './app.js';
 import { count, empty, folderOf, h, keyChip, minutes } from './dom.js';
+import { analyse, watch } from './analyse.js';
 import { deckButtons, mixButtons, mixFrom } from './decks.js';
 import { drag } from './drag.js';
+import { exportFiles } from './exportfiles.js';
 import { finder, off } from './finder.js';
 import { flowEditor, preset, PRESETS } from './flow.js';
 import { lengths, seconds, touch } from './length.js';
 import { choose, gather, insert, replace, same, step, without } from './order.js';
+import { addToPlaylist, showList } from './playlists.js';
 import { setKey } from './setkeys.js';
 import { tagManager, tagSelect } from './tags.js';
 
@@ -42,6 +45,8 @@ const fresh = () => ({
   removed: [],
   // Tracks the user keeps: position (from 1) and id.
   kept: [],
+  // Tracks every set must hold, in any place: their ids.
+  around: [],
   slots: null,
   leftOut: 0,
   untrusted: 0,
@@ -57,12 +62,47 @@ const fresh = () => ({
 const view = { home: null, tags: false, now: fresh(), versions: [], at: -1, name: '', picked: new Set(), wanted: null, folder: '/mnt' };
 /** Counts requests, so that an answer that comes too late is not shown. */
 let asked = 0;
+/** Told what an analysis finds, while the screen is open. */
+let analysed = null;
+watch((what) => analysed?.(what));
 /** The keys of the screen that is open. */
 let keys = null;
 document.addEventListener('keydown', (e) => keys?.(e));
 
 /** Puts children in place of the old ones; gaps are left out. */
 const put = (el, ...children) => el.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== ''));
+/** Nothing of the view of another master folder belongs to this one. */
+function belong() {
+  if (view.home !== app.state.home) Object.assign(view, { home: app.state.home, tags: false, now: fresh(), versions: [], at: -1, name: '', picked: new Set() });
+}
+/** How many tracks the set is to be built around. */
+export function pickedAround() {
+  belong();
+  return view.now.around.length;
+}
+/** Adds them to those tracks, and gives how many there are. */
+export function useInSet(ids) {
+  belong();
+  const s = view.now;
+  s.around = [...new Set([...s.around, ...ids])];
+  s.removed = s.removed.filter((id) => !ids.includes(id));
+  return s.around.length;
+}
+/** The tracks of `ids` the set does not hold yet, each once, copies of a file included. */
+export async function notInSet(ids, there = view.now.around) {
+  const each = await ask('one_of_each', { ids, there });
+  return Array.isArray(each) ? each : ids;
+}
+/** Opens the set builder; with `only`, these tracks take the place of the ones picked before. */
+export function openAround(only = null) {
+  if (only) {
+    belong();
+    view.now.around = [];
+    useInSet(only);
+  }
+  view.tags = false;
+  app.go('sets');
+}
 /** Opens a playlist here, from another screen. */
 export function openInSets(id) {
   view.wanted = id;
@@ -88,7 +128,7 @@ export async function sets(box) {
         : h('button', { type: 'button', class: 'primary', onclick: chooseHome }, 'Choose master folder')));
     return;
   }
-  if (view.home !== app.state.home) Object.assign(view, { home: app.state.home, tags: false, now: fresh(), versions: [], at: -1, name: '', picked: new Set() });
+  belong();
   if (view.wanted) view.tags = false;
   if (view.tags) {
     await tagManager(box, () => {
@@ -146,6 +186,7 @@ export async function sets(box) {
       locks: s.kept,
       tired: s.tries.flat(),
       removed: s.removed,
+      around: s.around,
       trusted_keys: s.trusted,
       master_tempo: s.tempo,
       seed: s.seed,
@@ -164,13 +205,13 @@ export async function sets(box) {
   };
   const travel = (by) => {
     asked++;
-    const { removed } = view.now;
+    const { removed, around } = view.now;
     view.at += by;
     view.now = structuredClone(view.versions[view.at]);
     waiting = null;
     trouble.replaceChildren();
     drawAll();
-    if (!same(removed, view.now.removed)) countUsable();
+    if (!same(removed, view.now.removed) || !same(around, view.now.around)) countUsable();
   };
 
   // ---- searching
@@ -225,7 +266,7 @@ export async function sets(box) {
   async function byHand(order, { taken = null, gone = [] } = {}) {
     if (changing) return false;
     const s = view.now;
-    const before = { kept: s.kept, first: s.first, last: s.last, tracks: s.tracks, each: s.each, given: s.given, removed: s.removed };
+    const before = { kept: s.kept, first: s.first, last: s.last, tracks: s.tracks, each: s.each, given: s.given, removed: s.removed, around: s.around };
     const kept = taken === null ? s.kept : [...s.kept.filter((k) => k.id !== taken), { id: taken }];
     s.kept = kept.map((k) => ({ id: k.id, position: order.indexOf(k.id) + 1 })).filter((k) => k.position);
     // What is done by hand goes before the track that was asked for at an end.
@@ -236,6 +277,8 @@ export async function sets(box) {
     }
     // Put back by hand, a track is no longer a removed one.
     s.removed = [...s.removed, ...gone].filter((id) => !order.includes(id));
+    // A picked track that was taken out or swapped is no longer asked for; one that is new was not in yet.
+    s.around = s.around.filter((id) => order.includes(id) || !now.includes(id));
     // One more or one less changes the length of the set, not the time of each track.
     if (order.length !== s.slots.length) Object.assign(s, { each: known().each, tracks: order.length, given: ['each', 'tracks'] });
     const own = ++asked;
@@ -250,8 +293,9 @@ export async function sets(box) {
     }
     Object.assign(s, { slots: seen.slots, line: seen.line });
     commit();
-    if (s.first !== before.first || s.last !== before.last || s.tracks !== before.tracks) drawForm();
-    if (!same(s.removed, before.removed)) countUsable();
+    const unpicked = !same(s.around, before.around);
+    if (unpicked || s.first !== before.first || s.last !== before.last || s.tracks !== before.tracks) drawForm();
+    if (unpicked || !same(s.removed, before.removed)) countUsable();
     trouble.replaceChildren();
     drawSet();
     return true;
@@ -287,6 +331,7 @@ export async function sets(box) {
       if (fix.max_step) s.step = fix.max_step;
       if (fix.tracks) Object.assign(s, { tracks: fix.tracks, given: touch(s.given, 'tracks') });
       if (fix.release) release(fix.release);
+      if (fix.bpm) Object.assign(s, { start: '', end: '' });
       if (fix.swap) {
         const place = (id) => s.kept.find((k) => k.id === id);
         const [a, b] = fix.swap.map(place);
@@ -294,17 +339,20 @@ export async function sets(box) {
         [a.position, b.position] = [b.position, a.position];
       }
       drawForm();
+      if (fix.release) countUsable();
       search();
     };
     const release = (gone) => {
       const s = view.now;
       s.kept = s.kept.filter((k) => !gone.includes(k.id));
+      s.around = s.around.filter((id) => !gone.includes(id));
       for (const end of ['first', 'last']) if (gone.includes(s[end]?.id)) s[end] = null;
     };
     return h('div', { class: 'warnbox', role: 'alert' },
       from && to ? h('p', {}, 'No set can go from ', track(from), ' to ', track(to), '. These two kept tracks are in the way.')
-        : h('p', {}, track(from ?? to), from ? ' leaves no way to the end of the set.' : ' cannot be reached from the start of the set.'),
-      h('p', { class: 'dim' }, `${why}. The set below is the one from before.`),
+        : from || to ? h('p', {}, track(from ?? to), from ? ' leaves no way to the end of the set.' : ' cannot be reached from the start of the set.')
+          : h('p', {}, 'No set can hold all the picked tracks.'),
+      h('p', { class: 'dim' }, `${why.replace(/\.$/, '')}. The set below is the one from before.`),
       h('div', { class: 'row' },
         fixes.map((f) => h('button', { type: 'button', onclick: () => apply(f) }, f.label)),
         fixes.length ? null : h('span', {}, 'No small change helps. Use more tracks, or keep fewer.')));
@@ -324,6 +372,8 @@ export async function sets(box) {
     }
     if (own !== counting) return;
     info = seen;
+    drawAround();
+    drawWaiting();
     const why = [
       [seen.untagged, 'without any tag'],
       [seen.other_tag, 'with other tags'],
@@ -331,6 +381,7 @@ export async function sets(box) {
       [seen.played, 'already played'],
       [seen.no_bpm, 'without BPM or key'],
       [seen.unsure, 'with an unsure key'],
+      [seen.copies, 'the same as another track'],
     ].filter(([n]) => n);
     put(usable, 
       h('p', {}, h('strong', { class: 'num' }, seen.usable.toLocaleString('en')), ` of ${count(seen.total, 'track')} can be used`),
@@ -418,21 +469,7 @@ export async function sets(box) {
     };
     const pinned = (name, label) => {
       const pick = async () => {
-        let chosen = null;
-        const box = finder({
-          label: `Search a track for: ${label}`,
-          find: (search, again) => ({ recipe: recipe(), ids: s.slots ? ids() : [], place: 'any', search, fresh: again }),
-          word: (row) => (row.usable ? 'Use' : null),
-          take: (row) => {
-            chosen = row;
-            box.el.closest('dialog').close();
-          },
-          close: () => box.el.closest('dialog').close(),
-        });
-        const done = dialog(label, box.el, [{ label: 'Cancel', value: null }]);
-        box.el.closest('dialog').classList.add('wide');
-        box.focus();
-        await done;
+        const chosen = await searchTrack(label, (row) => row.usable);
         if (!chosen) return;
         s[name] = chosen;
         const back = s.removed.includes(chosen.id);
@@ -473,6 +510,8 @@ export async function sets(box) {
         picker('Not from (played)', 'played', lists, 'Add...')) : null,
       check('trusted', 'Leave out unsure keys', countUsable),
       usable,
+      h('h2', {}, 'Built around'),
+      aroundBox,
       h('h2', {}, 'Length'),
       length,
       h('h2', {}, 'Rules'),
@@ -485,7 +524,74 @@ export async function sets(box) {
       pinned('first', 'First track'),
       pinned('last', 'Last track'),
       check('tempo', 'Player uses Master Tempo'));
+    drawAround();
     drawLength();
+  }
+
+  /** The search over all tracks in a dialog: the one taken, or null. */
+  async function searchTrack(label, usableHere) {
+    const s = view.now;
+    let chosen = null;
+    const found = finder({
+      label: `Search a track for: ${label}`,
+      find: (search, again) => ({ recipe: recipe(), ids: s.slots ? ids() : [], place: 'any', search, fresh: again }),
+      word: (row) => (usableHere(row) ? 'Use' : null),
+      take: (row) => {
+        chosen = row;
+        found.el.closest('dialog').close();
+      },
+      close: () => found.el.closest('dialog').close(),
+    });
+    const done = dialog(label, found.el, [{ label: 'Cancel', value: null }]);
+    found.el.closest('dialog').classList.add('wide');
+    found.focus();
+    await done;
+    return chosen;
+  }
+
+  const aroundBox = h('div', { class: 'picker' });
+  /** The tracks every set holds, named by the last answer of `set_sources`. */
+  function drawAround() {
+    const s = view.now;
+    const changed = () => {
+      drawAround();
+      countUsable();
+      drawSet();
+    };
+    const add = async () => {
+      const row = await searchTrack('Built around', (x) => x.usable && !s.around.includes(x.id));
+      if (!row) return;
+      const [id] = await notInSet([row.id]);
+      if (!id) return void message('This track is picked already.', 'note');
+      useInSet([id]);
+      changed();
+    };
+    const chips = s.around.map((id) => {
+      const t = info?.around?.find((x) => x.id === id);
+      const name = t ? trackName(t) || 'A track that is gone' : '...';
+      return h('li', { class: t && !t.usable ? 'bad' : null }, name, t && !t.usable ? h('span', { class: 'why' }, ` ${t.why}`) : null,
+        h('button', { type: 'button', class: 'plain', 'aria-label': `Take off: ${name}`, onclick: () => {
+          s.around = s.around.filter((x) => x !== id);
+          changed();
+        } }, 'x'));
+    });
+    // Redrawn also when the answer comes: the focus stays on the same button, else at its place.
+    const named = (b) => b.getAttribute('aria-label') ?? b.textContent;
+    const had = aroundBox.contains(document.activeElement) ? document.activeElement : null;
+    const at = had ? [...aroundBox.querySelectorAll('button')].indexOf(had) : -1;
+    put(aroundBox,
+      chips.length ? h('ul', { class: 'chips', 'aria-label': 'Built around' }, chips) : null,
+      h('p', { class: 'hint' }, chips.length ? 'Every set built holds all of them.' : 'Tracks that every set must hold. Add them here, or choose Use in set builder in the Library.'),
+      h('div', { class: 'row tight' },
+        h('button', { type: 'button', onclick: add }, 'Add track...'),
+        chips.length ? h('button', { type: 'button', class: 'plain', onclick: () => {
+          s.around = [];
+          changed();
+        } }, 'Clear') : null));
+    if (had) {
+      const all = [...aroundBox.querySelectorAll('button')];
+      (all.find((b) => named(b) === named(had)) ?? all[Math.min(at, all.length - 1)])?.focus();
+    }
   }
 
   // ---- the flow
@@ -527,6 +633,15 @@ export async function sets(box) {
 
   // ---- the set
 
+  /** The set as shown, saved or not. A stick takes the saved list, so that is offered only when it is the same. */
+  async function exportSet() {
+    const s = view.now;
+    const shown = ids();
+    const list = s.saved ? await ask('playlist', { id: s.saved.id }) : null;
+    const same = list && String(list.tracks.map((t) => t.id)) === String(shown);
+    await exportFiles({ name: s.saved?.name ?? (view.name.trim() || 'Set'), ids: shown, saved: same ? s.saved.id : null });
+  }
+
   function drawBar() {
     const s = view.now;
     const searching = bar.classList.contains('searching');
@@ -545,6 +660,7 @@ export async function sets(box) {
       ], 'Save changes'))) return;
       const done = await ask('save_set', { id, name, ids: ids(), recipe: recipe(), over });
       if (!done) return;
+      showList(done.id);
       message(id ? `${done.name} is saved.` : `Saved as playlist ${done.name}.`, 'note');
       if (done.warnings.length) message(done.warnings.slice(0, 8).join('\n'), 'note');
       s.saved = { id: done.id, name: done.name, gone: 0, over: false };
@@ -572,6 +688,7 @@ export async function sets(box) {
       } },
       h('input', { type: 'text', maxlength: '120', required: true, value: view.name, placeholder: 'Name', 'aria-label': 'Name of the new playlist', oninput: (e) => (view.name = e.target.value) }),
       h('button', { type: 'submit' }, 'Save as playlist')),
+      h('button', { type: 'button', onclick: exportSet }, 'Export...'),
     ] : null);
   }
   const saving = h('div', { class: 'row saving' });
@@ -640,6 +757,10 @@ export async function sets(box) {
     view.picked.clear();
     drawPicks();
   }
+  /** Only the picked tracks again: a search box that is open stays. */
+  function drawWaiting() {
+    put(queue, drawQueue());
+  }
   function pick(i, range) {
     const all = ids();
     view.picked = choose(all, view.picked, i, lastPick, range);
@@ -667,13 +788,44 @@ export async function sets(box) {
       } }, 'Close this list'));
   }
 
+  const queue = h('div', {});
+  /** The picked tracks that no set holds yet, in plain sight where the set will be. */
+  function drawQueue() {
+    const s = view.now;
+    const there = new Set(s.slots?.map((x) => x.id));
+    const wait = s.around.filter((id) => !there.has(id));
+    if (!wait.length) return null;
+    const rows = wait.map((id) => info?.around?.find((x) => x.id === id) ?? { id, usable: true, why: '', asked: true });
+    const not = rows.filter((t) => !t.usable && t.file).map((t) => t.id);
+    return h('div', { class: 'queue' },
+      h('div', { class: 'row' },
+        h('strong', { class: 'grow' }, s.slots ? `${count(wait.length, 'picked track')} not in this set yet. Press Build again.` : `${count(wait.length, 'track')} picked for this set`),
+        not.length ? h('button', { type: 'button', onclick: () => analyse({ ids: not }) }, `Analyse ${count(not.length, 'track')}`) : null,
+        h('button', { type: 'button', onclick: () => addToPlaylist(wait) }, 'Add to playlist...')),
+      h('ol', { class: 'setlist' }, rows.map((t) => {
+        const name = t.asked ? '...' : trackName(t) || 'A track that is gone';
+        return h('li', { class: t.usable ? 'around' : 'bad' }, h('div', { class: 'row' },
+          h('span', { class: 'grow' }, name, t.usable ? null : h('span', { class: 'bad' }, ` ${t.why}`)),
+          h('span', { class: 'num' }, t.bpm?.toFixed(1) ?? '-'),
+          keyChip(t.key, t.key_source, t.guess),
+          deckButtons(t),
+          h('button', { type: 'button', class: 'plain', 'aria-label': `Do not use ${name}`, onclick: () => {
+            s.around = s.around.filter((x) => x !== t.id);
+            drawAround();
+            drawSet();
+            countUsable();
+          } }, 'Remove')));
+      })));
+  }
+
   function drawSet() {
     closeSearch();
     drawBar();
     drawFlow();
     const s = view.now;
     if (!s.slots) {
-      put(list, h('p', { class: 'dim' }, 'Choose where the tracks come from and how long the set is, then press Build set. Every change of key stays in harmony.'));
+      drawWaiting();
+      put(list, queue, h('p', { class: 'dim' }, s.around.length ? 'Press Build set: these tracks get their places and others are found around them.' : 'Choose where the tracks come from and how long the set is, then press Build set. Every change of key stays in harmony.'));
       return;
     }
     const { slots } = s;
@@ -684,7 +836,9 @@ export async function sets(box) {
     const long = slots.reduce((sum, x) => sum + x.played, 0);
     const mean = (of) => slots.reduce((sum, x) => sum + Math.abs(of(x)), 0) / slots.length;
     const drawn = s.wish ? ` On average ${mean((x) => x.bpm - x.wish_bpm).toFixed(1)} BPM and ${mean((x) => x.energy - x.wish_energy).toFixed(1)} energy off your flow.` : '';
+    drawWaiting();
     put(list, [
+      queue,
       h('div', { class: 'row' }, h('span', { class: 'grow' }, `${count(slots.length, 'track')}, ${minutes(long)} ${known().each === null ? 'of whole tracks' : 'planned'}.${drawn}`), mixButtons(ids(), plannedTimes)),
       bad ? h('p', { class: 'warn' }, `${count(bad, 'step')} marked below ${bad === 1 ? 'breaks' : 'break'} a rule.`) : null,
       guesses ? h('p', { class: 'warn' }, `${count(guesses, 'key')} marked ? ${guesses === 1 ? 'is' : 'are'} not sure. Check by ear.`) : null,
@@ -705,6 +859,7 @@ export async function sets(box) {
     const all = ids();
     const name = trackName(x);
     const kept = s.kept.some((k) => k.id === x.id);
+    const around = s.around.includes(x.id);
     const under = h('div', { class: 'others' });
     const keep = (on) => {
       s.kept = s.kept.filter((k) => k.id !== x.id);
@@ -768,7 +923,8 @@ export async function sets(box) {
           drawFlow();
           e.target.closest('li').classList.toggle('kept', e.target.checked);
         } }), 'Keep'),
-        h('div', { class: 'name', title: name }, h('span', {}, name), x.review ? h('span', { class: 'mark', title: x.review }, 'check') : null),
+        h('div', { class: 'name', title: name }, h('span', {}, name), x.review ? h('span', { class: 'mark', title: x.review }, 'check') : null,
+          around ? h('span', { class: 'mark', title: 'The set is built around this track' }, 'picked') : null),
         h('span', { class: 'num' }, x.bpm.toFixed(1), off(x.bpm, x.wish_bpm, 1)),
         keyChip(x.key, x.key_source, x.guess),
         h('span', { class: 'num', title: 'Energy, 1 to 10' }, `E${x.energy}`, off(x.energy, x.wish_energy, 0)),
@@ -784,7 +940,7 @@ export async function sets(box) {
             h('button', { type: 'button', class: 'plain down', disabled: i === all.length - 1, onclick: () => move(1, '.down'), 'aria-label': `Move down: ${name}` }, 'Down')),
           deckButtons(x),
           mixFrom(all, i, name, plannedTimes))));
-    return h('li', { class: `${kept ? 'kept' : ''}${x.problem ? ' bad' : ''}` }, lines, under);
+    return h('li', { class: `${kept ? 'kept' : ''}${around ? ' around' : ''}${x.problem ? ' bad' : ''}` }, lines, under);
   }
 
   // ---- saved sets
@@ -838,6 +994,7 @@ export async function sets(box) {
       seed: r.seed,
       tries: r.tired.length ? [r.tired] : [],
       removed: r.removed,
+      around: r.around ?? [],
       kept: r.locks,
       slots: found.slots,
       line: found.line ?? null,
@@ -861,13 +1018,18 @@ export async function sets(box) {
     lists?.length ? opener : null,
     h('button', { type: 'button', onclick: openFile }, 'Import playlist file...'),
     h('button', { type: 'button', onclick: () => {
-      Object.assign(view, { now: fresh(), versions: [], at: -1, name: '', picked: new Set() });
+      // What was picked for a set waits for the next one; Clear under Built around takes it off.
+      const { around } = view.now;
+      Object.assign(view, { now: { ...fresh(), around }, versions: [], at: -1, name: '', picked: new Set() });
       asked++;
       trouble.replaceChildren();
       drawAll();
       countUsable();
     } }, 'New set'));
 
+  analysed = ({ row, ended }) => {
+    if (box.isConnected && (ended || view.now.around.includes(row))) countUsable();
+  };
   keys = (e) => {
     if (!box.isConnected) return;
     const does = setKey(e, {

@@ -3,6 +3,9 @@ import { count, gigabytes, h } from './dom.js';
 
 const view = { playlists: new Set() };
 
+/** Ticks a list to be written on a stick. */
+export const tickList = (id) => view.playlists.add(id);
+
 export async function usb(box) {
   const content = h('div', {});
   const look = async () => {

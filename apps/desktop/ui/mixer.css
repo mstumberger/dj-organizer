@@ -74,6 +74,8 @@ fieldset:disabled .c-turn { cursor: default; }
 
 .gridrow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.5rem; padding: 0.25rem; border: 1px solid var(--line); border-radius: 4px; }
 .gridrow button { padding: 0 0.3rem; font-size: 12px; }
+.deck .nogrid { flex-wrap: wrap; font-size: 13px; color: var(--accent); }
+.deck .nogrid button { padding: 0.05rem 0.4rem; font-size: 13px; }
 .gridrow .set { display: inline-flex; align-items: center; gap: 0.15rem; list-style: none; padding: 0; margin: 0; }
 .gridrow .set > i { font-style: normal; font-size: 11px; color: var(--dim); }
 .gridrow .control { width: 6.5rem; }
@@ -139,3 +141,5 @@ fieldset:disabled .c-turn { cursor: default; }
   .deck .own, .deck .tempo .c-name { display: none; }
   .deck .tempo { grid-template-columns: minmax(3rem, 1fr) auto; }
 }
+.cross label.field { display: flex; align-items: center; gap: 0.5rem; margin: 0.2rem 0 0; }
+.cross label.field select { flex: 1; min-width: 0; padding: 0.15rem 1.4rem 0.15rem 0.4rem; font-size: 0.8rem; }

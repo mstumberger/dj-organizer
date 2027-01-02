@@ -1,6 +1,6 @@
-// The questions before an analysis: which tracks, and what tempo to expect.
+// The analysis: the questions before it, running it, and which tracks it still works on.
 
-import { ask, dialog } from './app.js';
+import { ask, dialog, isRunning, job, message } from './app.js';
 import { count, h } from './dom.js';
 
 const PRESETS = [
@@ -82,4 +82,67 @@ export async function analyseDialog(ids = null) {
   check();
   (choices ? which : from).focus();
   return result;
+}
+
+/** Told what an analysis finds, when the Library is open. */
+export const listener = { row: () => {}, ended: async () => {} };
+const watchers = new Set();
+/** Also told: {} when something changed, { row: id } for a finished track, { ended, cancelled } at the end. */
+export const watch = (tell) => watchers.add(tell);
+const tell = (what = {}) => watchers.forEach((watcher) => watcher(what));
+
+// The requests of the running analysis in their order. The last `waiting` of them have not started.
+let requests = [];
+let waiting = 0;
+
+/** Whether a request takes the track. Which tracks lie in a folder the page does not know. */
+export const covers = (request, id, analysed) =>
+  (request.ids ? request.ids.includes(id) : request.folder === null && (request.all || !analysed));
+
+/** 'running', 'waiting' or null: what the analysis still has to do with this track. */
+export function analysisOf(id, analysed) {
+  const now = requests.length - 1 - waiting;
+  const at = requests.findIndex((r, i) => i >= now && covers(r, id, analysed) && !r.done.has(id));
+  return at < 0 ? null : at === now ? 'running' : 'waiting';
+}
+
+/** Runs the request, or puts it behind the analysis that runs. */
+export async function analyse(request) {
+  if (!request) return;
+  const entry = { ...request, done: new Set() };
+  const queued = isRunning('analyze');
+  requests.push(entry);
+  if (queued) waiting++;
+  tell();
+  const done = await job('Analysing', 'analyze', request, {
+    cancel: true,
+    kind: 'analyze',
+    progress: (p) => {
+      waiting = p.waiting ?? 0;
+      if (p.row) {
+        requests[requests.length - 1 - waiting]?.done.add(p.row.id);
+        listener.row(p.row);
+      }
+      tell({ row: p.row?.id });
+    },
+  });
+  // A queued request is part of the running job and ends with it.
+  if (done?.queued) {
+    waiting = done.waiting;
+    return void tell();
+  }
+  if (!done && queued) {
+    requests = requests.filter((r) => r !== entry);
+    waiting = Math.max(0, waiting - 1);
+    return void tell();
+  }
+  const ran = requests;
+  requests = [];
+  waiting = 0;
+  if (done) {
+    await listener.ended();
+    const why = done.failed.slice(0, 8).map((f) => `${f.file}: ${f.why}`);
+    message([`${done.done} of ${done.total} analysed, ${done.failed.length} failed.${done.cancelled ? ' Stopped.' : ''}`, ...why].join('\n'), 'note');
+  }
+  tell({ ended: ran, cancelled: !done || done.cancelled });
 }

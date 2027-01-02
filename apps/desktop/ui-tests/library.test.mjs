@@ -13,6 +13,7 @@ const loads = [0, 0];
 const loaded = [];
 rust((cmd, args) => {
   if (cmd === 'deck_load') loaded.push([args.deck, args.id]);
+  if (cmd === 'styles') return [{ id: 'hardtechno', name: 'Hard Techno', tracks: 3 }];
   if (cmd === 'tracks') return { rows: ROWS, total: ROWS.length };
   if (cmd === 'mixer_choices') return { beats: 32, seconds: 15, hold: 0.25, bass_swap: true, bands: true, linked: true, moves: 0.375 };
   if (cmd === 'midi') return { ports: [], pickup: true, bindings: [], revision: 1 };

@@ -42,15 +42,16 @@ export function setBpm(next) {
 }
 
 /** Both tracks over the length of the transition, as the crossfader makes them. */
-export function curve({ moves, bass_swap: swap }) {
+export function curve({ moves, bass_swap: swap, curve: full = 0 }) {
   const place = (x) => (x < moves ? 0.5 * x / moves : x > 1 - moves ? 1 - 0.5 * (1 - x) / moves : 0.5);
-  const line = (level) => `M${Array.from({ length: 101 }, (_, i) => `${3 * i} ${(76 - 66 * level(place(i / 100) * Math.PI / 2)).toFixed(1)}`).join('L')}`;
+  const level = (away) => Math.cos(Math.max(0, (away - full) / (1 - full)) * Math.PI / 2);
+  const line = (side) => `M${Array.from({ length: 101 }, (_, i) => `${3 * i} ${(76 - 66 * level(side(place(i / 100)))).toFixed(1)}`).join('L')}`;
   const text = (x, y, anchor, words, name) => svg('text', { x, y, 'text-anchor': anchor, class: name }, words);
   return svg('svg', { class: 'curve', viewBox: '0 0 300 96', role: 'img', 'aria-label': 'How loud both tracks are during the transition' },
     svg('rect', { class: 'rest', x: 300 * moves, y: 0, width: 300 * Math.max(0, 1 - 2 * moves), height: 80 }),
     swap && svg('path', { class: 'swap', d: 'M150 0V80' }),
-    svg('path', { class: 'out', d: line(Math.cos) }),
-    svg('path', { class: 'in', d: line(Math.sin) }),
+    svg('path', { class: 'out', d: line((x) => x) }),
+    svg('path', { class: 'in', d: line((x) => 1 - x) }),
     text(4, 22, 'start', 'this track', 'out'), text(296, 22, 'end', 'next track', 'in'),
     text(150, 92, 'middle', swap ? 'bass changes over' : 'both basses play'));
 }

@@ -32,9 +32,9 @@ export async function ask(cmd, args) {
   }
 }
 
-// Scanning and analysing run side by side; every other job runs alone. Rust enforces it too.
+// Scanning, analysing and exporting files run side by side; every other job runs alone. Rust enforces it too.
 const running = new Map();
-const beside = { scan: ['scan', 'alone'], analyze: ['alone'] };
+const beside = { scan: ['scan', 'alone'], analyze: ['alone'], files: ['files', 'alone'] };
 
 export const isRunning = (kind) => running.has(kind);
 

@@ -1,5 +1,6 @@
 // Two decks at the bottom of every screen. Rust plays; this shows where it is and passes on what is pressed.
 
+import { analyse, analyseDialog, analysisOf, covers, watch } from './analyse.js';
 import { ask, call, message, trackName } from './app.js';
 import { colorOf, cuePads, drawCues, drawParts, flagOf } from './cues.js';
 import { h, keyChip, minutes } from './dom.js';
@@ -102,10 +103,21 @@ function deck(name, index) {
     if (d.view?.click) send('click', v);
   });
   const saved = h('span', { class: 'saved', role: 'status' });
+  // The analysis of the loaded track: offered in plain sight without a grid, and again under Grid.
+  const analyseButtons = (again) => [
+    button(`Analyse${again}`, `Analyse this track${again.toLowerCase()}`, null, () => analyse({ ids: [d.info.track.id] })),
+    button('With a BPM range...', `Analyse this track${again.toLowerCase()} with a BPM range`, null, async () => analyse(await analyseDialog([d.info.track.id]))),
+  ];
+  const [once, ranged] = analyseButtons('');
+  const noGridSays = h('span', { role: 'status' });
+  const noGrid = h('div', { class: 'row tight nogrid', hidden: true }, noGridSays, once, ranged);
+  const againButtons = analyseButtons(' again');
+  const againSays = h('span', { class: 'dim', role: 'status' });
   const gridRow = h('div', { class: 'gridrow', hidden: true },
     h('span', { class: 'set' }, h('i', {}, 'ms'), needGrid.slice(0, 4)), needGrid[4],
     h('span', { class: 'set' }, h('i', {}, 'BPM'), needGrid.slice(5, 9)), h('span', { class: 'set' }, needGrid.slice(9), tap),
-    h('span', { class: 'set' }, click, clickLevel.el), undo, saved);
+    h('span', { class: 'set' }, click, clickLevel.el), undo, saved,
+    h('span', { class: 'set', title: 'A grid you corrected by hand stays' }, againButtons, againSays));
   const gridFold = h('button', { type: 'button', class: 'fold', 'aria-expanded': 'false', title: 'Correct the beat grid by ear and eye', onclick: () => {
     gridRow.hidden = !gridRow.hidden;
     gridFold.setAttribute('aria-expanded', String(!gridRow.hidden));
@@ -129,7 +141,7 @@ function deck(name, index) {
     gridRow));
   // The zoom works also while a preview has the deck.
   const el = h('section', { class: 'deck rows', 'aria-label': `Deck ${name}` },
-    h('div', { class: 'line' }, badge, title, key, time), h('div', {}, sections, wave), zoomed.el, parts);
+    h('div', { class: 'line' }, badge, title, key, time), h('div', {}, sections, wave), noGrid, zoomed.el, parts);
 
   const seek = (seconds) => {
     if (d.info && !parts.disabled) send('seek', Math.max(0, Math.min(d.info.seconds, seconds)));
@@ -222,15 +234,57 @@ function deck(name, index) {
     if (d.serial !== serial) return;
     d.info = info ?? null;
     base.key = drawn = '';
-    title.textContent = d.info ? (d.info.track ? trackName(d.info.track) : 'A track that is left out of the library') : 'Empty';
-    title.title = title.textContent + (d.info ? `\n${Math.round(d.info.bytes / 1e6)} MB in memory.` : '') + (d.info?.cut ? `\nOnly the first ${Math.floor(d.info.seconds / 60)} minutes of this long track are loaded.` : '');
-    key.replaceChildren(...(d.info ? [keyChip(d.info.track?.key, d.info.track?.key_source, d.info.track?.guess)] : []));
+    named();
     zoomed.load(d.info);
     show(d.view, last?.mix?.running);
   }
 
+  function named() {
+    title.textContent = d.info ? (d.info.track ? trackName(d.info.track) : 'A track that is left out of the library') : 'Empty';
+    title.title = title.textContent + (d.info ? `\n${Math.round(d.info.bytes / 1e6)} MB in memory.` : '') + (d.info?.cut ? `\nOnly the first ${Math.floor(d.info.seconds / 60)} minutes of this long track are loaded.` : '');
+    key.replaceChildren(...(d.info ? [keyChip(d.info.track?.key, d.info.track?.key_source, d.info.track?.guess)] : []));
+  }
+
+  /** The row of the library for the loaded track; only when it is still the same load. */
+  const track = () => (d.info && d.info.serial === d.view?.serial ? d.info.track : null);
+  /** The serial whose analysis ended and left it without a grid. */
+  let failed = 0;
+  function drawAnalysis() {
+    const loaded = track();
+    const state = loaded ? analysisOf(loaded.id, loaded.bpm !== null) : null;
+    if (state) failed = 0;
+    const gave = !state && failed === d.serial;
+    noGrid.hidden = !loaded || Boolean(d.view.bpm) || d.mixing;
+    const doing = state === 'running' ? 'Analysing...' : state ? 'Waiting for the analysis...' : '';
+    say(noGridSays, doing || (gave ? 'The analysis found no beat grid. Try a BPM range, or Tap under Grid.' : 'No beat grid yet.'));
+    once.hidden = gave;
+    [once, ranged, ...againButtons].forEach((b) => (b.disabled = !loaded || Boolean(state)));
+    say(againSays, doing);
+  }
+
+  /** An analysis changes the key, BPM and name of a loaded track; grid and cues come with the player. */
+  watch(async ({ row, ended, cancelled }) => {
+    const loaded = track();
+    if (!loaded) return;
+    const { serial } = d;
+    const mine = ended?.some((r) => r.done.has(loaded.id) || covers(r, loaded.id, loaded.bpm !== null));
+    if (mine || row === loaded.id) {
+      const info = await ask('deck_info', { deck: index });
+      if (info?.serial !== serial || d.serial !== serial) return;
+      d.info.track = info.track;
+      named();
+    }
+    // First the new grid, so that a track that has one is never said to have none.
+    if (mine && !cancelled) {
+      await poll();
+      failed = serial;
+    }
+    drawAnalysis();
+  });
+
   function show(view, mixing) {
     d.view = view;
+    d.mixing = Boolean(mixing);
     if (view.serial !== d.serial) load(view.serial);
     if (view.cues !== asked) loadCues(view.cues);
     const info = d.info;
@@ -268,6 +322,7 @@ function deck(name, index) {
     speed.classList.toggle('warn', !view.bpm);
     say(own, info && view.bpm ? `track ${view.bpm.toFixed(2)}` : '');
     zoomed.show(view);
+    drawAnalysis();
     draw();
   }
 
@@ -280,12 +335,20 @@ const status = h('span', { class: 'status', role: 'status' });
 const step = (label, title, by) => h('button', { type: 'button', title, 'aria-label': title, hidden: true, onclick: async () => take(await ask('mix_step', { by })) }, label);
 const [previous, again, next] = [step('Previous', 'Previous transition', -1), step('Again', 'This transition again, with the settings of now', 0), step('Next', 'Next transition', 1)];
 const stop = h('button', { type: 'button', disabled: true, onclick: async () => take(await ask('player_stop')) }, 'Stop');
+/** Off: the decks go on as they are and are free for the hand. On: goes on from the track that plays. */
+const auto = h('button', { type: 'button', 'aria-pressed': 'false', disabled: true, onclick: () => (last?.mix?.running ? leave() : goOn()) }, 'Automix');
 const mixer = (key) => async (v) => take(await ask('mixer', { [key]: v }));
 const crossfader = control('Crossfader', { shape: 'fader', min: 0, max: 1, rest: 0.5, midi: 'crossfader', text: (v) => (Math.abs(v - 0.5) < 0.005 ? 'middle' : v < 0.5 ? `A ${percent(1 - v)}` : `B ${percent(v)}`) }, mixer('crossfader'));
 const master = control('Volume', { min: 0, max: 1, rest: 0.8, fromMin: true, midi: 'volume', text: percent }, mixer('master'));
 bindable(crossfader.el, 'crossfader', 'Crossfader');
 bindable(master.el, 'volume', 'Volume');
 const cross = h('fieldset', { class: 'cross', 'aria-label': 'Crossfader' }, h('div', {}, crossfader.el));
+
+const CURVES = [[0, 'Smooth: quieter in the middle'], [0.25, 'Fuller'], [0.5, 'Both at full volume in the middle'], [0.95, 'Cut: full almost to the end']];
+const curves = h('select', { 'aria-label': 'Crossfader curve', title: 'Crossfader curve: how fast the other track gets quieter. Automix uses it too.', onchange: () => choose({ curve: Number(curves.value) }) },
+  CURVES.map(([value, text]) => h('option', { value }, text)));
+cross.append(h('label', { class: 'field' }, 'Curve', curves));
+onChoices((c) => (curves.value = String(CURVES.reduce((a, b) => (Math.abs(b[0] - c.curve) < Math.abs(a[0] - c.curve) ? b : a))[0])));
 
 const looks = h('button', { type: 'button', 'aria-expanded': 'false', title: 'Colours and zoom of the waveforms', onclick: () => {
   const radio = (label, value) => h('label', { class: 'check' }, h('input', { type: 'radio', name: 'bands', checked: colored === value, onchange: () => choose({ bands: value }) }), label);
@@ -300,7 +363,7 @@ const midi = h('button', { type: 'button', 'aria-expanded': 'false', title: 'Con
 
 const body = h('div', { id: 'decks-body', class: 'decks-body' },
   decks[0].el, h('div', { class: 'middle' }, h('div', { class: 'strips' }, decks[0].strip, master.el, decks[1].strip), cross), decks[1].el);
-box.append(h('div', { class: 'decks-head' }, h('h2', {}, 'Mixer'), fold, status, previous, again, next, stop, transitionButton(), looks, midi), learnLine, body);
+box.append(h('div', { class: 'decks-head' }, h('h2', {}, 'Mixer'), fold, status, auto, previous, again, next, stop, transitionButton(), looks, midi), learnLine, body);
 
 function setFolded(yes) {
   folded = yes;
@@ -337,6 +400,9 @@ function take(view) {
   const playing = mixing || view.decks.some((d) => d.playing);
   const loaded = view.decks.some((d) => d.serial);
   stop.disabled = !playing;
+  auto.setAttribute('aria-pressed', String(mixing));
+  auto.disabled = !mixing && !list();
+  auto.title = mixing ? 'Turn automix off: the music plays on and the decks are yours' : auto.disabled ? 'Open a set or a playlist first' : 'Turn automix on: goes on from the track that plays, else from the first one';
   previous.hidden = again.hidden = next.hidden = !mixing;
   previous.disabled = !mixing || view.mix.from === 0;
   next.disabled = !mixing || view.mix.to >= view.mix.total - 1;
@@ -395,11 +461,34 @@ export function deckButtons(track, tabindex = null) {
 
 /** Plays how the tracks go into each other, from the one at `from` on. `times`: gives how long the set plays them. */
 async function preview(ids, from, whole, times) {
+  used = { ids: [...ids], times };
   setFolded(false);
   take(await ask('mix_start', { ids, from, whole, ...times?.() }));
 }
 
+/** The list automix goes through: the last one played, else the last one shown. */
+let used = null;
+let shown = null;
+const list = () => [used, shown].find((l) => l?.ids.length > 1);
+
+async function leave() {
+  take(await ask('mix_leave'));
+}
+
+async function goOn() {
+  const on = last.decks.map((d, i) => (d.playing ? i : -1)).filter((i) => i >= 0)
+    // With both playing, the one the crossfader is at.
+    .sort((a, b) => Math.abs(a - last.crossfader) - Math.abs(b - last.crossfader))[0];
+  const id = decks[on]?.info?.track?.id;
+  const { ids, times } = [used, shown].find((l) => l?.ids.length > 1 && l.ids.includes(id)) ?? list();
+  if (id === undefined) return void preview(ids, 0, true, times);
+  // A track from elsewhere goes into the first one of the list.
+  const all = ids.includes(id) ? ids : [id, ...ids];
+  take(await ask('mix_start', { ids: all, from: all.indexOf(id), whole: true, on, ...times?.() }));
+}
+
 export function mixButtons(ids, times) {
+  if (ids.length > 1) shown = { ids: [...ids], times };
   const whole = h('input', { type: 'checkbox' });
   return h('span', { class: 'row tight' },
     h('button', { type: 'button', disabled: ids.length < 2, title: 'Hear the transitions from the first to the last', onclick: () => preview(ids, 0, whole.checked, times) }, 'Preview mix'),

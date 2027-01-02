@@ -77,7 +77,9 @@ globalThis.Node = class extends EventTarget {
   contains(other) {
     return other === this || this.children.some((c) => c.contains(other));
   }
-  closest() {
+  /** By tag name only; anything else is not found. */
+  closest(tag) {
+    for (let at = this; at; at = at.parentNode) if (at.tagName === tag.toUpperCase()) return at;
     return null;
   }
   querySelector() {
@@ -105,13 +107,13 @@ globalThis.Node = class extends EventTarget {
 };
 
 const named = new Map();
-const make = () => new Node();
+const make = (tag) => Object.assign(new Node(), { tagName: tag.toUpperCase() }, tag === 'input' ? { value: '' } : {});
 globalThis.document = Object.assign(new Node(), {
   body: new Node(),
   hidden: false,
   activeElement: null,
   createElement: make,
-  createElementNS: make,
+  createElementNS: (_, tag) => make(tag),
   createTextNode: (text) => Object.assign(new Node(), { words: text }),
   getElementById(id) {
     if (!named.has(id)) {
