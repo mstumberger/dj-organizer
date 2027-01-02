@@ -14,6 +14,7 @@ use dj_organizer_analysis::{self as analysis, AnalysisError, Expected, GridEdit,
 use dj_organizer_core::{
     CamelotKey, MasterLayout,
     rusqlite::{self, Connection, OptionalExtension, Transaction, TransactionBehavior, params},
+    shown_name,
 };
 use dj_organizer_scan::{
     self as scan, ScanOptions,
@@ -159,6 +160,7 @@ fn time_left(spent: Duration, done: usize, total: usize) -> String {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Row {
     pub id: i64,
+    /// Artist and title as they are shown; from the file name when the file has no title.
     pub artist: String,
     pub title: String,
     pub file: String,
@@ -189,16 +191,18 @@ const ROWS: &str = "SELECT f.id, f.path, f.artist, f.title, f.duration_ms, a.bpm
     WHERE f.state = 'present' AND f.skip_reason IS NULL";
 
 fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
-    let text = |t: Option<String>| lines(&t.unwrap_or_default()).replace('\n', " ");
+    let text = |t: &str| lines(t).replace('\n', " ");
+    let tag = |i| r.get::<_, Option<String>>(i).map(Option::unwrap_or_default);
     let path: PathBuf = bytes_path(r.get(1)?);
+    let name = shown_name(&path, &tag(2)?, &tag(3)?);
     let key: Option<String> = r.get(6)?;
     let source = r
         .get::<_, Option<String>>(11)?
         .and_then(|s| KeySource::parse(&s));
     Ok(Row {
         id: r.get(0)?,
-        artist: text(r.get(2)?),
-        title: text(r.get(3)?),
+        artist: text(&name.artist),
+        title: text(&name.title),
         file: path
             .file_name()
             .map(|n| show_path(n.as_ref()))
@@ -277,15 +281,10 @@ fn wheel(key: &Option<String>) -> Option<(u8, bool)> {
 }
 
 fn name_order(row: &Row) -> (bool, String, String) {
-    let shown = if row.title.is_empty() {
-        &row.file
-    } else {
-        &row.title
-    };
     (
         row.artist.is_empty(),
         row.artist.to_lowercase(),
-        shown.to_lowercase(),
+        row.title.to_lowercase(),
     )
 }
 
@@ -315,10 +314,7 @@ fn sort(rows: &mut [Row], by: &str, descending: bool) {
     rows.sort_by_cached_key(name_order);
     let text = |t: &str| (!t.is_empty()).then(|| t.to_lowercase());
     match by {
-        "title" => rows.sort_by(|a, b| {
-            let of = |r: &Row| text(&r.title).or_else(|| text(&r.file));
-            compare(of(a), of(b), descending)
-        }),
+        "title" => rows.sort_by(|a, b| compare(text(&a.title), text(&b.title), descending)),
         "bpm" => rows.sort_by(|a, b| compare(a.bpm, b.bpm, descending)),
         "key" => rows.sort_by(|a, b| compare(wheel(&a.key), wheel(&b.key), descending)),
         "energy" => rows.sort_by(|a, b| compare(a.energy, b.energy, descending)),

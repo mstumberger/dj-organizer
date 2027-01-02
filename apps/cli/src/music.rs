@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use anyhow::Context;
 use clap::{Args, Subcommand};
 use dj_organizer_analysis::{self as analysis, Expected, GridEdit, Range, Track, clean, eval};
-use dj_organizer_core::rusqlite::{Connection, params};
+use dj_organizer_core::rusqlite::{Connection, OptionalExtension, params};
 use dj_organizer_core::{CamelotKey, Library, MasterLayout};
-use dj_organizer_setbuild::{Length, Options, Slot, build};
+use dj_organizer_setbuild::{Length, Options, Point, Slot, Wish, build};
+use dj_organizer_tags::{self as tags, Sources};
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -49,7 +51,7 @@ pub enum Command {
     /// Set a track's key by hand, for example 8A; analyze keeps it.
     Key { track: String, key: CamelotKey },
     /// Build a set that rises in BPM and energy and stays in key.
-    BuildSet(SetArgs),
+    BuildSet(Box<SetArgs>),
     /// Compare the analysis with rekordbox's on a stick (reads only).
     Eval {
         stick: PathBuf,
@@ -79,9 +81,30 @@ pub struct ReviewArgs {
 #[derive(Args)]
 #[group(skip)]
 pub struct SetArgs {
-    /// Take tracks from this playlist instead of the whole library.
+    /// Take tracks from this playlist instead of the whole library. Can be given several times.
     #[arg(long)]
-    from: Option<String>,
+    from: Vec<String>,
+    /// Only tracks with this tag. Several: any of them, or all with --all-tags.
+    #[arg(long)]
+    tag: Vec<String>,
+    /// A track must have all of the tags, not only one of them.
+    #[arg(long, requires = "tag")]
+    all_tags: bool,
+    /// No track with this tag.
+    #[arg(long)]
+    not_tag: Vec<String>,
+    /// No track of this playlist, because it was played already.
+    #[arg(long)]
+    played: Vec<String>,
+    /// Minutes and seconds played of each track, for example 3:00. Whole tracks without.
+    #[arg(long, value_parser = seconds)]
+    each: Option<f64>,
+    /// BPM over the set, as percent=BPM: 0=145,50=156,100=148. Goes down where it is drawn down.
+    #[arg(long, value_parser = curve, conflicts_with_all = ["start_bpm", "end_bpm"])]
+    bpm_curve: Option<Curve>,
+    /// Energy from 1 to 10 over the set: 0=2,60=10,100=4.
+    #[arg(long, value_parser = curve)]
+    energy_curve: Option<Curve>,
     #[arg(long, conflicts_with = "tracks", required_unless_present = "tracks")]
     minutes: Option<f64>,
     #[arg(long)]
@@ -111,6 +134,52 @@ pub struct SetArgs {
     /// Leave out tracks whose key the analysis is not sure of.
     #[arg(long)]
     trusted_keys: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Curve(Vec<Point>);
+
+fn curve(text: &str) -> Result<Curve, String> {
+    let point = |part: &str| {
+        let (at, value) = part.split_once('=')?;
+        let at = at.trim().trim_end_matches('%').parse::<f64>().ok()? / 100.0;
+        Some(Point {
+            at,
+            value: value.trim().parse().ok()?,
+        })
+    };
+    let points: Option<Vec<Point>> = text.split(',').map(point).collect();
+    points
+        .map(Curve)
+        .ok_or_else(|| "write percent=value, for example 0=145,50=156,100=148".into())
+}
+
+fn seconds(text: &str) -> Result<f64, String> {
+    let (minutes, rest) = text.split_once(':').unwrap_or((text, "0"));
+    match (minutes.parse::<u32>(), rest.parse::<u32>()) {
+        (Ok(m), Ok(s)) if s < 60 && m <= 1440 => Ok(f64::from(m * 60 + s)),
+        _ => Err("write minutes and seconds, for example 3:00".into()),
+    }
+}
+
+fn sources(conn: &Connection, args: &SetArgs) -> anyhow::Result<Sources> {
+    let tag = |name: &String| -> anyhow::Result<i64> {
+        tags::find(conn, name)?.with_context(|| format!("there is no tag {}", clean(name)))
+    };
+    let list = |name: &String| -> anyhow::Result<i64> {
+        conn.query_row("SELECT id FROM playlists WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .with_context(|| format!("no playlist named {}", clean(name)))
+    };
+    Ok(Sources {
+        tags: args.tag.iter().map(tag).collect::<Result<_, _>>()?,
+        all: args.all_tags,
+        not_tags: args.not_tag.iter().map(tag).collect::<Result<_, _>>()?,
+        playlists: args.from.iter().map(list).collect::<Result<_, _>>()?,
+        played: args.played.iter().map(list).collect::<Result<_, _>>()?,
+    })
 }
 
 pub fn run(layout: &MasterLayout, command: Command) -> anyhow::Result<()> {
@@ -267,7 +336,13 @@ fn filtered_review(conn: &Connection, args: &ReviewArgs) -> anyhow::Result<Vec<T
 }
 
 fn build_set(conn: &mut Connection, args: &SetArgs) -> anyhow::Result<()> {
-    let mut tracks = analysis::load_tracks(conn, args.from.as_deref())?;
+    let mut tracks = analysis::load_tracks(conn, None)?;
+    let sources = sources(conn, args)?;
+    if sources != Sources::default() {
+        let filter = sources.load(conn)?;
+        tracks.retain(|t| filter.out(t.id).is_none());
+        println!("{} tracks fit the tags and playlists", tracks.len());
+    }
     if args.trusted_keys {
         let all = tracks.len();
         tracks.retain(Track::trusted_key);
@@ -281,7 +356,7 @@ fn build_set(conn: &mut Connection, args: &SetArgs) -> anyhow::Result<()> {
         .filter_map(|t| {
             Some(dj_organizer_setbuild::Track {
                 id: t.id,
-                artist: t.artist.clone(),
+                artist: t.known_artist(),
                 bpm: t.bpm?,
                 key: t.key?,
                 energy: t.energy.unwrap_or(0.0),
@@ -321,9 +396,15 @@ fn build_set(conn: &mut Connection, args: &SetArgs) -> anyhow::Result<()> {
         locks,
         master_tempo: !args.no_master_tempo,
         seed: args.seed,
+        wish: Wish {
+            bpm: args.bpm_curve.clone().map_or_else(Vec::new, |c| c.0),
+            energy: args.energy_curve.clone().map_or_else(Vec::new, |c| c.0),
+        },
+        each: args.each,
+        ..Options::default()
     };
     let set = build(&pool, &options)?;
-    print_set(&set, &tracks);
+    print_set(&set, &tracks, args.each.is_none());
     if let Some(name) = &args.name {
         save_playlist(conn, name, &set)?;
         println!("saved as playlist {}", clean(name));
@@ -331,13 +412,13 @@ fn build_set(conn: &mut Connection, args: &SetArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_set(set: &[Slot], tracks: &[Track]) {
+fn print_set(set: &[Slot], tracks: &[Track], whole: bool) {
     let mut seconds = 0.0;
     for (i, slot) in set.iter().enumerate() {
         let Some(t) = tracks.iter().find(|t| t.id == slot.id) else {
             continue;
         };
-        seconds += t.duration_s.unwrap_or(300.0);
+        seconds += slot.seconds;
         let mark = if t.trusted_key() { "" } else { "?" };
         let check = t
             .review_reason
@@ -356,9 +437,14 @@ fn print_set(set: &[Slot], tracks: &[Track]) {
         }
     }
     println!(
-        "{} tracks, {:.0} minutes of audio (mix overlaps not counted)",
+        "{} tracks, {:.0} minutes{}",
         set.len(),
-        seconds / 60.0
+        seconds / 60.0,
+        if whole {
+            " of whole tracks (transitions not taken off)"
+        } else {
+            ""
+        }
     );
     let unsure = unsure_keys(set, tracks);
     if unsure > 0 {
@@ -482,7 +568,14 @@ mod tests {
                 .unwrap();
         }
         let args = SetArgs {
-            from: None,
+            from: Vec::new(),
+            tag: Vec::new(),
+            all_tags: false,
+            not_tag: Vec::new(),
+            played: Vec::new(),
+            each: Some(180.0),
+            bpm_curve: None,
+            energy_curve: None,
             minutes: None,
             tracks: Some(3),
             start_bpm: None,
@@ -529,5 +622,70 @@ mod tests {
         assert_eq!(count(true, false, false), 1);
         assert_eq!(count(false, true, false), 1);
         assert_eq!(count(false, false, true), 0);
+    }
+
+    #[test]
+    fn curves_and_times_are_read_from_text() {
+        assert_eq!(seconds("3:05"), Ok(185.0));
+        assert_eq!(seconds("4"), Ok(240.0));
+        assert!(
+            ["", "x", "3:75", "-1", "1:2:3"]
+                .iter()
+                .all(|t| seconds(t).is_err())
+        );
+        let points = curve("0=145, 50%=156,100=148").unwrap().0;
+        assert_eq!(
+            (points.len(), points[1].at, points[1].value),
+            (3, 0.5, 156.0)
+        );
+        assert!(
+            ["", "5", "0=x", "0=1;5=2"]
+                .iter()
+                .all(|t| curve(t).is_err())
+        );
+    }
+
+    #[test]
+    fn a_set_takes_only_tagged_tracks() {
+        let mut lib = Library::open_in_memory().unwrap();
+        tags::prepare(lib.conn()).unwrap();
+        for id in 1..=6 {
+            lib.conn()
+                .execute(
+                    "INSERT INTO files(id, path, size, mtime_ns) VALUES (?1, ?2, 1, 1)",
+                    params![id, format!("/m/{id}.mp3").into_bytes()],
+                )
+                .unwrap();
+            lib.conn()
+                .execute(
+                    "INSERT INTO analysis(file_id, bpm, key, energy, engine) VALUES (?1, 140 + ?1, '8A', ?1, 'test')",
+                    [id],
+                )
+                .unwrap();
+        }
+        let tag = tags::create(lib.conn(), "Schranz").unwrap();
+        tags::set(lib.conn(), &[2, 4, 6], tag, true).unwrap();
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: SetArgs,
+        }
+        let parse = |more: &[&str]| {
+            let words = ["x", "--tracks", "2", "--name", "s"].iter().chain(more);
+            <Line as clap::Parser>::try_parse_from(words).map(|l| l.args)
+        };
+        build_set(
+            lib.conn_mut(),
+            &parse(&["--tag", "schranz", "--bpm-curve", "0=146,100=142"]).unwrap(),
+        )
+        .unwrap();
+        let ids: Vec<i64> = analysis::load_tracks(lib.conn(), Some("s"))
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(ids.iter().all(|id| [2, 4, 6].contains(id)), "{ids:?}");
+        assert!(build_set(lib.conn_mut(), &parse(&["--tag", "nope"]).unwrap()).is_err());
+        assert!(parse(&["--all-tags"]).is_err());
     }
 }

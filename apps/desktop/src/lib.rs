@@ -9,12 +9,15 @@ mod jobs;
 mod library;
 mod playlists;
 mod sets;
+mod tags;
 mod usb;
 
 #[cfg(test)]
 mod deck_tests;
 #[cfg(test)]
 mod hand_tests;
+#[cfg(test)]
+mod set_tests;
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -112,6 +115,8 @@ pub struct App {
     jobs: Mutex<jobs::Jobs>,
     /// Stops the scan or the job that runs alone.
     cancel: AtomicBool,
+    /// Counts set searches; only the newest goes on.
+    pub(crate) searches: AtomicU64,
     stop_analysis: AtomicBool,
     /// Tracks analysed at once, from the cores and the memory free at the start.
     workers: usize,
@@ -177,6 +182,7 @@ impl App {
             }),
             jobs: Mutex::default(),
             cancel: AtomicBool::new(false),
+            searches: AtomicU64::new(0),
             stop_analysis: AtomicBool::new(false),
             workers: dj_organizer_analysis::default_workers(),
         }
@@ -221,6 +227,22 @@ impl App {
             "move_track" => args(a).and_then(|a| self.move_track(a)),
             "build_set" => args(a).and_then(|a| self.build_set(a)),
             "save_set" => args(a).and_then(|a| self.save_set(a)),
+            "set_sources" => args(a).and_then(|a| self.set_sources(a)),
+            "check_set" => args(a).and_then(|a| self.check_set(a)),
+            "set_alternatives" => args(a).and_then(|a| self.set_alternatives(a)),
+            "saved_sets" => self.saved_sets(),
+            "open_set" => args(a).and_then(|a| self.open_set(a)),
+            "tags" => self.tags(),
+            "tags_of" => args(a).and_then(|a| self.tags_of(a)),
+            "tag_create" => args(a).and_then(|a| self.tag_create(a)),
+            "tag_rename" => args(a).and_then(|a| self.tag_rename(a)),
+            "tag_merge" => args(a).and_then(|a| self.tag_merge(a)),
+            "tag_delete" => args(a).and_then(|a| self.tag_delete(a)),
+            "tag_set" => args(a).and_then(|a| self.tag_set(a)),
+            "tag_accept" => args(a).and_then(|a| self.tag_accept(a)),
+            "tag_refuse" => args(a).and_then(|a| self.tag_refuse(a)),
+            "tag_suggest" => self.tag_suggest(),
+            "tag_tracks" => args(a).and_then(|a| self.tag_tracks(a)),
             "deck_load" => args(a).and_then(|a| self.deck_load(a)),
             "deck_info" => args(a).and_then(|a| self.deck_info(a)),
             "deck" => args(a).and_then(|a| self.deck(a)),

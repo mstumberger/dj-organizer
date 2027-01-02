@@ -1,6 +1,7 @@
 import { app, ask, chooseFolder, chooseHome, isRunning, job, message, trackName } from './app.js';
 import { analyseDialog } from './analyse.js';
 import { openMenu } from './menu.js';
+import { tagDialog } from './tags.js';
 import { count, empty, h, keyChip, keySource, minutes, waveform } from './dom.js';
 import { deckButtons, hooks, loadDeck } from './decks.js';
 
@@ -315,6 +316,7 @@ function table(box) {
     openMenu(`Actions for ${trackName(row)}`, [
       [`Analyse now${what}`, () => analyse({ ids })],
       [`Analyse with a BPM range...${what}`, async () => analyse(await analyseDialog(ids))],
+      [`Tags...${what}`, () => tagDialog(ids, trackName(row))],
       ['Load on deck A', () => loadDeck(0, row)],
       ['Load on deck B', () => loadDeck(1, row)],
       ['Halve BPM', () => change({ half: true })],

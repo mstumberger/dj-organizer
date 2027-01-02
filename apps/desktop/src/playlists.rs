@@ -3,7 +3,10 @@
 use std::{fs, path::PathBuf};
 
 use anyhow::{Context, ensure};
-use dj_organizer_core::rusqlite::{Connection, OptionalExtension, params};
+use dj_organizer_core::{
+    MasterLayout,
+    rusqlite::{Connection, OptionalExtension, params},
+};
 use dj_organizer_dedupe::{Session, playlists};
 use dj_organizer_export::names::{fold, printable, safe_name};
 use serde::Deserialize;
@@ -60,7 +63,7 @@ pub(crate) fn check_name(conn: &Connection, name: &str, own: Option<i64>) -> any
     Ok(())
 }
 
-fn ids(conn: &Connection, playlist: i64) -> anyhow::Result<Vec<i64>> {
+pub(crate) fn ids(conn: &Connection, playlist: i64) -> anyhow::Result<Vec<i64>> {
     let mut q = conn
         .prepare("SELECT file_id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position")?;
     let ids = q.query_map([playlist], |r| r.get(0))?;
@@ -83,7 +86,11 @@ pub(crate) fn put(conn: &Connection, playlist: i64, ids: &[i64]) -> anyhow::Resu
 
 /// Writes the .m3u8 files again after a change.
 pub(crate) fn write(s: &Session) -> anyhow::Result<Vec<String>> {
-    let problems = playlists::write_all(s.lib.conn(), &s.layout)
+    write_lists(s.lib.conn(), &s.layout)
+}
+
+pub(crate) fn write_lists(conn: &Connection, layout: &MasterLayout) -> anyhow::Result<Vec<String>> {
+    let problems = playlists::write_all(conn, layout)
         .context("the change is saved, but the list files could not be written")?;
     Ok(problems.iter().map(|p| lines(p)).collect())
 }

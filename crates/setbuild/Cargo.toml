@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 dj-organizer-core.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

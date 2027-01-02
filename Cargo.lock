@@ -1085,6 +1085,7 @@ dependencies = [
  "dj-organizer-export",
  "dj-organizer-scan",
  "dj-organizer-setbuild",
+ "dj-organizer-tags",
  "dj-organizer-usb",
  "serde_json",
  "tempfile",
@@ -1127,6 +1128,7 @@ dependencies = [
  "dj-organizer-core",
  "dj-organizer-export",
  "dj-organizer-scan",
+ "dj-organizer-tags",
  "rayon",
  "rustix",
  "rusty-chromaprint",
@@ -1148,6 +1150,7 @@ dependencies = [
  "dj-organizer-player",
  "dj-organizer-scan",
  "dj-organizer-setbuild",
+ "dj-organizer-tags",
  "dj-organizer-usb",
  "serde",
  "serde_json",
@@ -1214,6 +1217,20 @@ version = "0.1.0"
 dependencies = [
  "dj-organizer-core",
  "proptest",
+ "serde",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "dj-organizer-tags"
+version = "0.1.0"
+dependencies = [
+ "dj-organizer-core",
+ "dj-organizer-export",
+ "dj-organizer-scan",
+ "lofty",
+ "serde",
+ "tempfile",
  "thiserror 2.0.24",
 ]
 
