@@ -351,7 +351,11 @@ fn apply(opts: &Options, fix: &Fix) -> Options {
     match fix {
         Fix::MaxStep(step) => o.max_step = *step,
         Fix::Tracks(n) => o.length = Length::Tracks(*n),
-        Fix::Release(ids) => o.locks.retain(|_, id| !ids.contains(id)),
+        Fix::Release(ids) => {
+            o.locks.retain(|_, id| !ids.contains(id));
+            o.around.retain(|id| !ids.contains(id));
+        }
+        Fix::Bpm => (o.start_bpm, o.end_bpm) = (None, None),
         Fix::Swap(a, b) => {
             for id in o.locks.values_mut() {
                 *id = if id == a {
