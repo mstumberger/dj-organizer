@@ -2,7 +2,7 @@ import { app, ask, chooseFolder, chooseHome, isRunning, job, message, trackName 
 import { analyseDialog } from './analyse.js';
 import { openMenu } from './menu.js';
 import { count, empty, h, keyChip, keySource, minutes, waveform } from './dom.js';
-import { deckButtons, loadDeck } from './decks.js';
+import { deckButtons, hooks, loadDeck } from './decks.js';
 
 const ROW = 32;
 const PAGE = 200;
@@ -142,6 +142,8 @@ function table(box) {
   // The row with the cursor, and all chosen rows by id.
   let cursor = -1;
   let cursorId = null;
+  /** The row of the cursor, also when it is scrolled out of what is loaded. */
+  let chosen = null;
   let anchor = -1;
   let picked = new Set();
   let dirty = false;
@@ -291,6 +293,7 @@ function table(box) {
     }
     cursor = i;
     cursorId = row.id;
+    chosen = row;
     const top = i * ROW;
     if (top < scroller.scrollTop) scroller.scrollTop = top;
     if (top + ROW > scroller.scrollTop + scroller.clientHeight) scroller.scrollTop = top + ROW - scroller.clientHeight;
@@ -379,7 +382,7 @@ function table(box) {
     generation++;
     pages.clear();
     cursor = anchor = -1;
-    cursorId = null;
+    cursorId = chosen = null;
     picked = new Set();
     scroller.scrollTop = 0;
     edit(null);
@@ -473,6 +476,8 @@ function table(box) {
     draw();
   });
 
+  hooks.selectedTrack = () => (box.isConnected ? chosen : null);
+
   return {
     freshen,
     // At most four redraws a second, however fast the results come.
@@ -481,8 +486,8 @@ function table(box) {
       redraw ??= setTimeout(() => {
         redraw = null;
         draw();
-        const chosen = rowAt(cursor);
-        if (chosen?.id === cursorId && !dirty && !editor.contains(document.activeElement)) edit(chosen);
+        const now = rowAt(cursor);
+        if (now?.id === cursorId && !dirty && !editor.contains(document.activeElement)) edit(now);
       }, 250);
     },
   };

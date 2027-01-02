@@ -41,6 +41,11 @@ Only `purge` deletes music. Only `format` erases a drive, after you type its nam
 The mixer is at the bottom of the window: A and B at a track load it on one of two decks, and Preview mix plays how the tracks of a set or playlist go into
 each other. Playing never changes a file. A track takes 10 MB of memory a minute; of a very long one only the first 20 minutes or so are loaded.
 
+Turn the wheel over a knob or fader, or drag it; Shift makes fine steps and a double-click puts it back. The zoomed waveform goes from the whole track to
+single samples. Loops, a beat grid that you correct while it plays (saved in the library as set by hand), and the length and shape of the transitions of a preview are
+there too. Right-click a control and choose MIDI Learn to move it with a controller; what it learns is in `~/.config/dj-organizer/midi.json`. The page's own tests:
+`node --test apps/desktop/ui-tests/*.test.mjs`.
+
 Keys come from dj-organizer's own analysis of the audio, unless you set one yourself. A key marked with `?` is one the analysis is not sure of: check it by ear. Keys in file tags are never used, only mentioned under `dj-organizer review`.
 
 ## Licence

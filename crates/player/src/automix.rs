@@ -24,6 +24,9 @@ pub trait TrackSource: Send {
     fn load(&mut self, i: usize, stop: &AtomicBool) -> Result<Arc<Track>, String>;
 }
 
+/// Asked for: this transition once more. 1 is the next one, -1 the one before, 0 nothing.
+const AGAIN: i32 = 2;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MixStatus {
     pub running: bool,
@@ -34,8 +37,9 @@ pub struct MixStatus {
     pub to: usize,
     pub total: usize,
     pub whole: bool,
-    /// Beats of the overlap, 0 for a plain crossfade.
+    /// Beats of the overlap, 0 for a plain crossfade, and its length in seconds.
     pub beats: u32,
+    pub seconds: f64,
     pub note: Option<String>,
     /// "before", "overlap" or "after".
     pub phase: &'static str,
@@ -102,7 +106,8 @@ impl Mixer {
         locked(&self.status).clone()
     }
     pub fn step(&self, by: i32) {
-        self.asked.store(by.signum(), Relaxed);
+        self.asked
+            .store(if by == 0 { AGAIN } else { by.signum() }, Relaxed);
     }
 }
 
@@ -132,6 +137,7 @@ type Pair = [(usize, Arc<Track>); 2];
 impl Run {
     fn play(&mut self, from: usize) -> Result<(), String> {
         let mut at = from.min(self.source.count() - 2);
+        let mut again = false;
         'fresh: loop {
             self.held.retain(|(i, _)| (at..at + 3).contains(i));
             locked(&self.status).loading = true;
@@ -145,16 +151,22 @@ impl Run {
             let mut planned = self.plan(&now, 0.0);
             // From the start of the set, or from shortly before the transition that was asked for.
             if self.whole {
-                let around = plan::pair(&(&*now[0].1).into(), &(&*now[1].1).into(), 0.0, false);
+                let around = plan::pair(
+                    &(&*now[0].1).into(),
+                    &(&*now[1].1).into(),
+                    0.0,
+                    false,
+                    &self.player.style(),
+                );
                 planned.transition.start = match at {
-                    0 => Some(0.0),
+                    0 if !again => Some(0.0),
                     _ => around.transition.start,
                 };
             }
             let [out, into] = &now;
             let mut serial =
                 self.player
-                    .send_transition(planned.transition, Some(&out.1), &into.1)?;
+                    .send_transition(planned.transition, Some(&out.1), &into.1, None)?;
             loop {
                 self.say(&now, &planned);
                 if !self.wait(|s, phase| s >= serial && phase != MixPhase::Off)? {
@@ -167,27 +179,54 @@ impl Run {
                 let after = next.map(|n| [now[1].clone(), n]);
                 let mut coming = None;
                 if let Some(pair) = after {
-                    let p = self.plan(&pair, planned.free_from);
-                    let s = self
-                        .player
-                        .send_transition(p.transition, None, &pair[1].1)?;
-                    coming = Some((pair, p, s));
+                    coming = Some((pair, Vec::new()));
                 } else {
                     self.player.send_mix_end()?;
                 }
-                let until = coming.as_ref().map(|c| c.2);
-                if !self.wait(|s, phase| phase == MixPhase::Off || until.is_some_and(|u| s >= u))? {
-                    return Ok(());
+                // Planned again whenever the user changes the style, until it has begun.
+                loop {
+                    let style = self.player.style();
+                    if let Some((pair, sent)) = &mut coming {
+                        let p = self.plan(pair, planned.free_from);
+                        let after = Some(serial);
+                        let s =
+                            self.player
+                                .send_transition(p.transition, None, &pair[1].1, after)?;
+                        sent.push((p, s));
+                    }
+                    let until = coming.as_ref().map(|c| c.1[0].1);
+                    let over = |s, phase| phase == MixPhase::Off || until.is_some_and(|u| s >= u);
+                    let changed = || until.is_some() && self.player.style() != style;
+                    if !self.wait(|s, phase| over(s, phase) || changed())? {
+                        return Ok(());
+                    }
+                    let shared = self.player.shared();
+                    let phase = shared.mix_phase();
+                    if self.asked.load(Relaxed) != 0 || over(shared.mix_serial(), phase) {
+                        break;
+                    }
                 }
                 match (self.asked.swap(0, Relaxed), coming) {
                     (0, None) => return Ok(()),
-                    (0, Some((pair, p, s))) => (now, planned, serial) = (pair, p, s),
+                    (0, Some((pair, sent))) => {
+                        // The one that has begun; a later one came too late.
+                        let begun = self.player.shared().mix_serial();
+                        let i = sent.iter().position(|(_, s)| *s == begun).unwrap_or(0);
+                        let (p, s) = sent[i].clone();
+                        (now, planned, serial) = (pair, p, s);
+                    }
+                    (AGAIN, _) => {
+                        (at, again) = (now[0].0, true);
+                        continue 'fresh;
+                    }
                     (by, _) if by > 0 => {
+                        again = false;
                         // After the last transition there is nothing to go to: play it again.
                         at = now[1].0.min(self.source.count() - 2);
                         continue 'fresh;
                     }
                     _ => {
+                        again = false;
                         at = now[0].0.saturating_sub(1);
                         continue 'fresh;
                     }
@@ -199,7 +238,13 @@ impl Run {
 
     fn plan(&self, pair: &Pair, not_before: f64) -> Planned {
         let [a, b] = pair;
-        plan::pair(&(&*a.1).into(), &(&*b.1).into(), not_before, self.whole)
+        plan::pair(
+            &(&*a.1).into(),
+            &(&*b.1).into(),
+            not_before,
+            self.whole,
+            &self.player.style(),
+        )
     }
 
     fn say(&self, pair: &Pair, planned: &Planned) {
@@ -207,6 +252,7 @@ impl Run {
         s.loading = false;
         (s.from, s.to) = (pair[0].0, pair[1].0);
         s.beats = planned.transition.beats;
+        s.seconds = planned.transition.length;
         s.note.clone_from(&planned.note);
     }
 

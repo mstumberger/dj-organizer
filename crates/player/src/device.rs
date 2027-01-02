@@ -1,5 +1,7 @@
 //! The sound card, through cpal. The only part that tests cannot listen to.
 
+use std::time::Duration;
+
 use cpal::{
     BufferSize, Device, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -62,14 +64,22 @@ fn start<T: SizedSample + FromSample<f32> + Send + 'static>(
     mut seat: Seat,
 ) -> Result<cpal::Stream, cpal::Error> {
     seat.set_rate(config.sample_rate);
+    let rate = f64::from(config.sample_rate.max(1));
     let alarm = seat.alarm();
     let channels = usize::from(config.channels).max(1);
     let mut stereo = [0.0f32; 512];
     device.build_output_stream(
         config,
-        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let time = info.timestamp();
+            let wait = time.playback.duration_since(time.callback);
+            // Nonsense from a driver counts as no delay.
+            let wait = wait.min(Duration::from_secs(1));
+            let mut done = 0;
             for part in out.chunks_mut(channels * stereo.len() / 2) {
                 let frames = part.len() / channels;
+                done += frames;
+                seat.due_in(wait + Duration::from_secs_f64(done as f64 / rate));
                 seat.render(&mut stereo[..frames * 2]);
                 for (out, x) in part.chunks_mut(channels).zip(stereo.as_chunks().0) {
                     spread(out, *x);

@@ -19,6 +19,7 @@ dj-organizer-setbuild = { path = "crates/setbuild" }
 dj-organizer-usb = { path = "crates/usb" }
 dj-organizer-export = { path = "crates/export" }
 dj-organizer-player = { path = "crates/player" }
+dj-organizer-midi = { path = "crates/midi" }
 anyhow = "1"
 blake3 = "1.8"
 clap = { version = "4.6", features = ["derive", "env"] }

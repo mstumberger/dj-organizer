@@ -11,12 +11,16 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use dj_organizer_core::rusqlite::OptionalExtension;
-use dj_organizer_player::{Command, Grid, Track, TrackSource, decode};
+use dj_organizer_player::{Command, Grid, LEVELS, PART, Track, TrackSource, decode};
 use dj_organizer_scan::files::bytes_path;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{App, lines, locked, read_only};
+use crate::{
+    App,
+    desk::{Action, ChoicesArgs, Desk},
+    lines, locked, read_only,
+};
 
 const MOVING: &str = "Files are being moved or a drive is being freed. Wait for it to end.";
 /// More than any night needs.
@@ -60,23 +64,13 @@ pub(crate) struct DeckArgs {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "action", content = "value", rename_all = "snake_case")]
-enum Action {
-    Play,
-    Pause,
-    Cue,
-    Sync(bool),
-    KeyLock(bool),
-    /// Seconds.
-    Seek(f64),
-    /// Beats.
-    Jump(f64),
-    /// Percent; 0 is the original.
-    Tempo(f64),
-    Gain(f32),
-    Low(f32),
-    Mid(f32),
-    High(f32),
+pub(crate) struct WaveArgs {
+    deck: usize,
+    serial: u64,
+    /// A column is 4 to this power frames.
+    level: u32,
+    /// Counted in parts of `PART` columns.
+    part: usize,
 }
 
 #[derive(Deserialize)]
@@ -112,7 +106,13 @@ fn deck(d: usize) -> anyhow::Result<usize> {
 }
 
 /// Decodes one track of the library. The file is closed again when this returns.
-fn load(files: &Files, db: &Path, id: i64, stop: &AtomicBool) -> anyhow::Result<Arc<Track>> {
+fn load(
+    files: &Files,
+    desk: &Desk,
+    db: &Path,
+    id: i64,
+    stop: &AtomicBool,
+) -> anyhow::Result<Arc<Track>> {
     let _reading = locked(&files.reading);
     ensure!(!files.moving.load(SeqCst), MOVING);
     let conn = read_only(db)?.context("There is no library yet.")?;
@@ -140,6 +140,7 @@ fn load(files: &Files, db: &Path, id: i64, stop: &AtomicBool) -> anyhow::Result<
         }
         _ => bail!("This file was not there at the last scan. Connect its drive and scan again."),
     }
+    let bytes = path.clone();
     let path: PathBuf = bytes_path(path);
     let sound = match decode(&path, stop) {
         Ok(s) => s,
@@ -151,6 +152,9 @@ fn load(files: &Files, db: &Path, id: i64, stop: &AtomicBool) -> anyhow::Result<
     let grid = bpm
         .zip(first)
         .and_then(|(bpm, first)| Grid::new(bpm, (first - shift) / 1000.0));
+    let on_deck = (0..2).any(|d| desk.player.on_deck(d).is_some_and(|(_, t)| t.id == id));
+    // A correction may not be in the library yet.
+    let grid = locked(&desk.grids).loaded(db, id, &bytes, shift, grid, on_deck);
     Ok(Arc::new(Track::new(
         id,
         sound.frames,
@@ -162,6 +166,7 @@ fn load(files: &Files, db: &Path, id: i64, stop: &AtomicBool) -> anyhow::Result<
 
 struct Set {
     files: Arc<Files>,
+    desk: Arc<Desk>,
     db: PathBuf,
     ids: Vec<i64>,
 }
@@ -171,7 +176,8 @@ impl TrackSource for Set {
         self.ids.len()
     }
     fn load(&mut self, i: usize, stop: &AtomicBool) -> Result<Arc<Track>, String> {
-        load(&self.files, &self.db, self.ids[i], stop).map_err(|e| lines(&format!("{e:#}")))
+        load(&self.files, &self.desk, &self.db, self.ids[i], stop)
+            .map_err(|e| lines(&format!("{e:#}")))
     }
 }
 
@@ -187,8 +193,10 @@ impl App {
     pub(crate) fn deck_load(&self, a: LoadArgs) -> anyhow::Result<Value> {
         let d = deck(a.deck)?;
         let ticket = self.files.asked[d].fetch_add(1, SeqCst) + 1;
+        self.save_grids(true);
         let track = load(
             &self.files,
+            &self.desk,
             &self.layout().database(),
             a.id,
             &self.files.moving,
@@ -219,45 +227,43 @@ impl App {
             "seconds": track.seconds(),
             "cut": track.cut,
             "bytes": track.bytes(),
+            "rate": track.rate,
+            "frames": track.frames.len(),
             "wave": track.wave,
         }))
     }
 
     pub(crate) fn deck(&self, a: DeckArgs) -> anyhow::Result<Value> {
         let d = deck(a.deck)?;
-        let track = |d| self.player.on_deck(d).map(|(_, t)| t);
-        let own = track(d).context("Load a track on this deck first.")?;
-        const NO_GRID: &str =
-            "has no beat grid. Analyse it, or set its BPM and first beat in the Library.";
-        let command = match a.action {
-            Action::Play => Command::Play(d),
-            Action::Pause => Command::Pause(d),
-            Action::Cue => Command::Cue(d),
-            Action::Sync(on) => {
-                if on {
-                    let other = track(1 - d).context("Load a track on the other deck first.")?;
-                    ensure!(own.grid.is_some(), "This track {NO_GRID}");
-                    ensure!(
-                        other.grid.is_some(),
-                        "The track on the other deck {NO_GRID}"
-                    );
-                }
-                Command::Sync(d, on)
-            }
-            Action::KeyLock(on) => Command::KeyLock(d, on),
-            Action::Seek(s) => Command::Seek(d, s),
-            Action::Jump(beats) => {
-                ensure!(own.grid.is_some(), "This track {NO_GRID}");
-                Command::Jump(d, beats)
-            }
-            Action::Tempo(percent) => Command::Tempo(d, 1.0 + percent / 100.0),
-            Action::Gain(g) => Command::Gain(d, g),
-            Action::Low(g) => Command::Eq(d, 0, g),
-            Action::Mid(g) => Command::Eq(d, 1, g),
-            Action::High(g) => Command::Eq(d, 2, g),
-        };
-        self.player.send(command).map_err(said)?;
+        self.desk.act(d, &a.action, true)?;
         Ok(self.player_view())
+    }
+
+    /// A part of the waveform, 7 bytes a column as hexadecimal text: both ends as 16 bits with the low
+    /// byte first, then the low, mid and high band.
+    pub(crate) fn deck_wave(&self, a: WaveArgs) -> anyhow::Result<Value> {
+        let (serial, track) = self
+            .player
+            .on_deck(deck(a.deck)?)
+            .context("Load a track on this deck first.")?;
+        ensure!(serial == a.serial, "There is another track on this deck.");
+        ensure!(a.level < LEVELS, "There is no such zoom.");
+        let columns = track.columns(a.level, a.part.saturating_mul(PART), PART);
+        let mut text = String::with_capacity(columns.len() * 14);
+        for b in columns.iter().flat_map(|c| c.bytes()) {
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
+            text.push(char::from(DIGITS[usize::from(b >> 4)]));
+            text.push(char::from(DIGITS[usize::from(b & 15)]));
+        }
+        Ok(json!(text))
+    }
+
+    pub(crate) fn mixer_choices(&self, a: ChoicesArgs) -> anyhow::Result<Value> {
+        let choices = self.desk.choose(&a)?;
+        let mut answer = json!(choices);
+        // For the drawing of the curve.
+        answer["moves"] = json!(choices.style().moves(choices.beats));
+        Ok(answer)
     }
 
     pub(crate) fn mixer(&self, a: MixerArgs) -> anyhow::Result<Value> {
@@ -272,7 +278,12 @@ impl App {
 
     pub(crate) fn player_view(&self) -> Value {
         let v = self.player.view();
-        let decks = v.decks.map(|d| {
+        let decks = [0, 1].map(|i| {
+            let d = &v.decks[i];
+            let (changed, saved) = match self.player.on_deck(i) {
+                Some((_, t)) => locked(&self.desk.grids).state(t.id),
+                None => (false, true),
+            };
             json!({
                 "serial": d.serial,
                 "seconds": d.seconds,
@@ -283,6 +294,17 @@ impl App {
                 "gain": d.gain,
                 "eq": d.eq,
                 "level": d.level,
+                "heard": d.heard,
+                "bpm": d.grid.map(|g| g.bpm),
+                "first_beat": d.grid.map(|g| g.first()),
+                "loop": d.looped.map(|l| json!({
+                    "start": l.start, "end": l.end, "beats": l.beats, "on": l.on,
+                })),
+                "loop_in": d.loop_in,
+                "click": d.click,
+                "grid_changed": changed,
+                "grid_saved": saved,
+                "taps": self.desk.tapped(i),
             })
         });
         let mix = v.mix.map(|m| {
@@ -294,6 +316,7 @@ impl App {
                 "total": m.total,
                 "whole": m.whole,
                 "beats": m.beats,
+                "seconds": m.seconds,
                 "note": m.note,
                 "phase": m.phase,
                 "skipped": m.skipped.iter()
@@ -303,8 +326,10 @@ impl App {
         json!({
             "decks": decks,
             "crossfader": v.crossfader,
+            "master": v.master,
             "mix": mix,
-            "problem": v.problem,
+            "midi": self.midi_short(),
+            "problem": v.problem.or_else(|| self.desk.take_said()),
         })
     }
 
@@ -325,8 +350,10 @@ impl App {
         for asked in &self.files.asked {
             asked.fetch_add(1, SeqCst);
         }
+        self.save_grids(true);
         let set = Set {
             files: self.files.clone(),
+            desk: self.desk.clone(),
             db: self.layout().database(),
             ids: a.ids,
         };

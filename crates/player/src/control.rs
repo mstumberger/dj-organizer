@@ -5,8 +5,8 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{
-            AtomicBool, AtomicU64,
-            Ordering::{Acquire, Relaxed},
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, SeqCst},
         },
         mpsc,
     },
@@ -18,8 +18,8 @@ use rtrb::{Consumer, Producer};
 use crate::{
     automix::{MixStatus, Mixer, TrackSource},
     engine::{Command, Engine, Loaded, MixPhase, Program, Shared, engine},
-    plan::Transition,
-    track::Track,
+    plan::{Style, Transition},
+    track::{Grid, Track},
 };
 
 /// A paused player gives the device back after this long.
@@ -56,6 +56,12 @@ impl Seat {
         match &mut self.engine {
             Some(e) => e.render(out),
             None => out.fill(0.0),
+        }
+    }
+    /// How long from now until the last frame of the next `render` is heard.
+    pub fn due_in(&mut self, wait: Duration) {
+        if let Some(e) = &mut self.engine {
+            e.due_in(wait);
         }
     }
     pub fn alarm(&self) -> Alarm {
@@ -107,12 +113,29 @@ pub struct DeckView {
     pub gain: f32,
     pub eq: [f32; 3],
     pub level: f32,
+    /// Where the listener is now: `seconds` is ahead of that by what the device holds.
+    pub heard: f64,
+    pub grid: Option<Grid>,
+    /// The loop that runs, or the last one.
+    pub looped: Option<LoopView>,
+    pub loop_in: Option<f64>,
+    pub click: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopView {
+    pub start: f64,
+    pub end: f64,
+    /// 0 when it was set without a grid.
+    pub beats: f64,
+    pub on: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct View {
     pub decks: [DeckView; 2],
     pub crossfader: f32,
+    pub master: f32,
     pub mix: Option<MixStatus>,
     /// Said once.
     pub problem: Option<String>,
@@ -141,6 +164,7 @@ pub struct Player {
     shared: Arc<Shared>,
     inner: Mutex<Inner>,
     mixer: Mutex<Option<Mixer>>,
+    style: Mutex<Style>,
     serial: AtomicU64,
 }
 
@@ -168,6 +192,7 @@ impl Player {
                 quiet_since: None,
             }),
             mixer: Mutex::new(None),
+            style: Mutex::default(),
             serial: AtomicU64::new(0),
         }
     }
@@ -199,6 +224,13 @@ impl Player {
 
     /// A command for the decks by hand; a running mix has to be stopped first.
     pub fn send(&self, command: Command) -> Result<(), String> {
+        self.post(command)?;
+        self.wait();
+        Ok(())
+    }
+
+    /// The same without waiting until it is done.
+    pub fn post(&self, command: Command) -> Result<(), String> {
         if self.mixing() && !matches!(command, Command::Master(_) | Command::Stop) {
             return Err("Stop the mix preview first.".into());
         }
@@ -206,7 +238,14 @@ impl Player {
         if matches!(command, Command::Play(_)) {
             self.open(&mut inner)?;
         }
-        inner.send(command)
+        inner.push(command)
+    }
+
+    /// So that a look at the decks right after a command shows what it did. Without the lock, which a
+    /// controller may need meanwhile.
+    fn wait(&self) {
+        let sent = locked(&self.inner).sent;
+        wait(&self.shared, sent);
     }
 
     /// Ends the mix and all sound.
@@ -246,7 +285,19 @@ impl Player {
         Ok(())
     }
 
-    /// To another transition: 1 is the next one, -1 the one before.
+    pub fn style(&self) -> Style {
+        *locked(&self.style)
+    }
+
+    /// How the next transitions go. False when it makes no sense; then nothing changes.
+    pub fn set_style(&self, style: Style) -> bool {
+        if style.is_valid() {
+            *locked(&self.style) = style;
+        }
+        style.is_valid()
+    }
+
+    /// To another transition: 1 is the next one, -1 the one before, 0 this one again.
     pub fn step_mix(&self, by: i32) -> Result<(), String> {
         match locked(&self.mixer).as_ref().filter(|m| m.running()) {
             Some(m) => {
@@ -271,6 +322,7 @@ impl Player {
         transition: Transition,
         outgoing: Option<&Arc<Track>>,
         incoming: &Arc<Track>,
+        after: Option<u64>,
     ) -> Result<u64, String> {
         let mut inner = locked(&self.inner);
         let outgoing = outgoing.map(|t| inner.ready(self.serial(), t));
@@ -281,6 +333,7 @@ impl Player {
             transition,
             outgoing,
             incoming,
+            after,
         }))?;
         Ok(serial)
     }
@@ -312,27 +365,25 @@ impl Player {
         {
             inner.close();
         }
-        let f = |a: &std::sync::atomic::AtomicU32| f32::from_bits(a.load(Relaxed));
-        let decks = [0, 1].map(|d| {
-            let d = &self.shared.decks[d];
-            DeckView {
-                serial: d.serial.load(Relaxed),
-                seconds: f64::from_bits(d.seconds.load(Relaxed)),
-                tempo: f64::from_bits(d.tempo.load(Relaxed)),
-                playing: d.playing.load(Relaxed),
-                synced: d.synced.load(Relaxed),
-                key_lock: d.key_lock.load(Relaxed),
-                gain: f(&d.gain),
-                eq: [0, 1, 2].map(|i| f(&d.eq[i])),
-                level: f(&d.level),
-            }
-        });
+        let decks = self.decks();
+        let (crossfader, master) = self.levels();
         View {
             decks,
-            crossfader: f(&self.shared.crossfader),
+            crossfader,
+            master,
             problem: inner.problem.take(),
             mix: locked(&self.mixer).as_ref().map(Mixer::status),
         }
+    }
+
+    /// The crossfader and the volume.
+    pub fn levels(&self) -> (f32, f32) {
+        let f = |a: &AtomicU32| f32::from_bits(a.load(Relaxed));
+        (f(&self.shared.crossfader), f(&self.shared.master))
+    }
+
+    pub fn decks(&self) -> [DeckView; 2] {
+        [0, 1].map(|d| self.shared.deck(d))
     }
 
     fn open(&self, inner: &mut Inner) -> Result<(), String> {
@@ -369,6 +420,69 @@ impl Player {
     }
 }
 
+impl Shared {
+    /// The numbers of a deck, all from the same moment.
+    pub fn deck(&self, d: usize) -> DeckView {
+        // The callback writes for less than a microsecond.
+        for _ in 0..1000 {
+            let version = self.version.load(SeqCst);
+            let view = deck_view(self, d);
+            if version.is_multiple_of(2) && self.version.load(SeqCst) == version {
+                return view;
+            }
+            std::hint::spin_loop();
+        }
+        deck_view(self, d)
+    }
+}
+
+fn deck_view(s: &Shared, d: usize) -> DeckView {
+    let d = &s.decks[d];
+    let f = |a: &AtomicU32| f32::from_bits(a.load(Relaxed));
+    let g = |a: &AtomicU64| f64::from_bits(a.load(Relaxed));
+    let (seconds, tempo, playing) = (g(&d.seconds), g(&d.tempo), d.playing.load(Relaxed));
+    let [start, end, beats] = [0, 1, 2].map(|i| g(&d.looped[i]));
+    let looped = (end > 0.0).then(|| LoopView {
+        start,
+        end,
+        beats,
+        on: d.looping.load(Relaxed),
+    });
+    let mut heard = seconds;
+    let due = g(&s.due);
+    if playing && due > 0.0 {
+        let ahead = (due - s.clock.elapsed().as_secs_f64()).clamp(0.0, 2.0);
+        heard -= ahead * tempo;
+        // The way back at the end of a loop is not heard yet.
+        if let Some(l) = looped.filter(|l| l.on && heard < l.start && seconds >= l.start - 0.006) {
+            heard = l.start + (heard - l.start).rem_euclid(l.end - l.start);
+        }
+    }
+    DeckView {
+        serial: d.serial.load(Relaxed),
+        seconds,
+        tempo,
+        playing,
+        synced: d.synced.load(Relaxed),
+        key_lock: d.key_lock.load(Relaxed),
+        gain: f(&d.gain),
+        eq: [0, 1, 2].map(|i| f(&d.eq[i])),
+        level: f(&d.level),
+        heard: heard.max(0.0),
+        grid: Grid::new(g(&d.grid[0]), g(&d.grid[1])),
+        looped,
+        loop_in: Some(g(&d.mark)).filter(|m| *m >= 0.0),
+        click: f(&d.click),
+    }
+}
+
+fn wait(shared: &Shared, sent: u64) {
+    let start = Instant::now();
+    while shared.taken.load(Acquire) < sent && start.elapsed() < ANSWER {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 impl Inner {
     fn ready(&mut self, serial: u64, track: &Arc<Track>) -> Loaded {
         self.tracks.retain(|_, t| t.strong_count() > 0);
@@ -378,6 +492,12 @@ impl Inner {
     }
 
     fn send(&mut self, command: Command) -> Result<(), String> {
+        self.push(command)?;
+        wait(&self.shared, self.sent);
+        Ok(())
+    }
+
+    fn push(&mut self, command: Command) -> Result<(), String> {
         self.empty_queue();
         self.commands
             .push(command)
@@ -386,11 +506,6 @@ impl Inner {
         if let Some(e) = &mut self.engine {
             e.take_commands();
             self.empty_queue();
-        }
-        // So that a look at the decks right after this shows what it did.
-        let start = Instant::now();
-        while self.shared.taken.load(Acquire) < self.sent && start.elapsed() < ANSWER {
-            std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())
     }

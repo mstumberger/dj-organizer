@@ -5,15 +5,17 @@ use dj_organizer_player::Command::*;
 use crate::common::*;
 
 /// The same run twice, once with only A and once with only B in the output.
-fn alone(steps: impl Fn(&mut Rig) -> Vec<f32>) -> [Vec<f32>; 2] {
+pub fn alone(steps: impl Fn(&mut Rig) -> Vec<f32>) -> [Vec<f32>; 2] {
     [0.0, 1.0].map(|side| {
         let mut rig = Rig::new();
         rig.send(Crossfade(side));
+        // Below the limiter, so that beat 1 stays louder than the others.
+        rig.send(Master(0.25));
         steps(&mut rig)
     })
 }
 
-fn together(a: &[f32], b: &[f32], beats: usize) {
+pub fn together(a: &[f32], b: &[f32], beats: usize) {
     let (a, b) = (onsets(a), onsets(b));
     assert!(
         a.len() >= beats && b.len() >= beats,

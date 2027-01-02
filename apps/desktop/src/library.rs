@@ -13,7 +13,7 @@ use anyhow::{Context, ensure};
 use dj_organizer_analysis::{self as analysis, AnalysisError, Expected, GridEdit, KeySource};
 use dj_organizer_core::{
     CamelotKey, MasterLayout,
-    rusqlite::{self, Connection, Transaction, TransactionBehavior, params},
+    rusqlite::{self, Connection, OptionalExtension, Transaction, TransactionBehavior, params},
 };
 use dj_organizer_scan::{
     self as scan, ScanOptions,
@@ -479,6 +479,7 @@ impl App {
         };
         let lib = self.job_library()?;
         let conn = lib.conn();
+        let db = self.layout().database();
         let started = Instant::now();
         let (mut done, mut total, mut failed) = (0, 0, Vec::new());
         let mut cancelled = false;
@@ -515,6 +516,16 @@ impl App {
                                 done += 1;
                                 finished = row(conn, id)
                                     .map_err(|e| AnalysisError::Input(e.to_string()))?;
+                                let found = conn
+                                    .query_row(
+                                        "SELECT bpm, first_beat_ms FROM analysis
+                                         WHERE file_id = ?1 AND NOT grid_manual
+                                             AND bpm IS NOT NULL AND first_beat_ms IS NOT NULL",
+                                        [id],
+                                        |r| Ok((r.get(0)?, r.get(1)?)),
+                                    )
+                                    .optional()?;
+                                self.desk.analysed(&db, id, found);
                             }
                             Err(e) => {
                                 failed.push(json!({"file": name, "why": lines(&e.to_string())}));

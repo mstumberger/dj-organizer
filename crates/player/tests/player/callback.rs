@@ -42,21 +42,55 @@ fn rendering_does_not_allocate_or_free() {
                 Command::Master(0.9),
             ],
         );
+        let g = |bpm| dj_organizer_player::Grid::new(bpm, 0.21);
+        for beats in [0.25, 4.0] {
+            render(
+                &mut rig,
+                vec![
+                    Command::Click(0, 0.5),
+                    Command::Loop(0, beats),
+                    Command::LoopIn(1),
+                    Command::Grid(0, g(121.0)),
+                ],
+            );
+            render(
+                &mut rig,
+                vec![
+                    Command::LoopOut(1),
+                    Command::LoopScale(0, 0.5),
+                    Command::LoopMove(0, 1.0),
+                    Command::Grid(1, g(126.0)),
+                ],
+            );
+            render(
+                &mut rig,
+                vec![
+                    Command::LoopOn(0, false),
+                    Command::LoopOn(1, false),
+                    Command::LoopOn(0, true),
+                    Command::LoopScale(0, 2.0),
+                    Command::Seek(1, 3.0),
+                ],
+            );
+        }
         render(&mut rig, vec![Command::Cue(0), Command::Pause(1)]);
         let (a, b, c) = (song(126.0), song(128.0), song(125.0));
-        let first = plan::pair(&(&*a).into(), &(&*b).into(), 0.0, false);
-        let second = plan::pair(&(&*b).into(), &(&*c).into(), first.free_from, false);
+        let style = plan::Style::default();
+        let first = plan::pair(&(&*a).into(), &(&*b).into(), 0.0, false, &style);
+        let second = plan::pair(&(&*b).into(), &(&*c).into(), first.free_from, false, &style);
         let start = Program {
             serial: 1,
             transition: first.transition,
             outgoing: Some(rig.loaded(&a)),
             incoming: rig.loaded(&b),
+            after: None,
         };
         let next = Program {
             serial: 2,
             transition: second.transition,
             outgoing: None,
             incoming: rig.loaded(&c),
+            after: Some(1),
         };
         drop((a, b, c));
         render(
