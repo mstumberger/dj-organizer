@@ -20,5 +20,9 @@ dj-organizer-tags.workspace = true
 dj-organizer-usb.workspace = true
 dj-organizer-export.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Lets the console clear a line (MIT OR Apache-2.0); clap uses it.
+anstyle-query = "1.1"
+
 [dev-dependencies]
 tempfile.workspace = true

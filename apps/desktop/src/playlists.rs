@@ -5,6 +5,7 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, ensure};
 use dj_organizer_core::{
     MasterLayout,
+    paths::typed,
     rusqlite::{Connection, OptionalExtension, params},
 };
 use dj_organizer_dedupe::{Session, playlists};
@@ -133,7 +134,7 @@ impl App {
         let _job = self.job("Importing playlists", Stop::No)?;
         let mut s = self.session()?;
         self.memory().plan = None;
-        let dirs: Vec<PathBuf> = a.folders.iter().map(PathBuf::from).collect();
+        let dirs: Vec<PathBuf> = a.folders.iter().map(|f| typed(f)).collect();
         let r = playlists::import(&mut s.lib, &s.layout, &dirs)?;
         let mut warnings: Vec<String> = r.warnings.iter().map(|w| lines(w)).collect();
         warnings.extend(write(&s)?);

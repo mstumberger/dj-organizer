@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use zbus::Message;
 
 use super::*;
+use crate::drive::Refusal;
 
 type Change = Box<dyn Fn(&mut Vec<Drive>)>;
 type Case<'a> = (&'a dyn Fn(&mut Drive), Refusal);

@@ -1,5 +1,5 @@
 import { app, ask, call, chooseFolder, chooseHome, confirm, dialog, message, trackName } from './app.js';
-import { count, empty, h, keyChip, minutes } from './dom.js';
+import { count, empty, folderOf, h, keyChip, minutes } from './dom.js';
 import { deckButtons, mixButtons, mixFrom } from './decks.js';
 import { drag } from './drag.js';
 import { finder, off } from './finder.js';
@@ -806,7 +806,7 @@ export async function sets(box) {
     if (!path) return;
     const found = await ask('open_list_file', { path, each: remembered() });
     if (!found) return;
-    view.folder = path.slice(0, path.lastIndexOf('/')) || '/';
+    view.folder = folderOf(path);
     const { name, left, by_name } = found;
     show(found, { flow: 'taken', notice: left.length || by_name.length ? { name, left, by_name } : null }, name);
   }

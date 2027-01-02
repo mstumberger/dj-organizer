@@ -1,26 +1,28 @@
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fs,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
 use dj_organizer_core::MasterLayout;
-use dj_organizer_scan::{ScanOptions, ScanReport, files::Mounts, scan};
+use dj_organizer_scan::{
+    ScanOptions, ScanReport,
+    files::{Mounts, bytes_path, path_bytes},
+    scan,
+};
 
 use crate::{
     RunReport, Session,
     groups::{self, Found},
     mover::{Mover, Step, hash_file},
-    plan::{PlanOptions, plan},
+    plan::{PlanOptions, plan, quarantine_path},
     playlists, runs, store,
 };
 
 #[path = "../../scan/src/testfiles.rs"]
 mod testfiles;
-use testfiles::{flac, mp3};
+use testfiles::{flac, mp3, symlink};
 
 struct World {
     dir: tempfile::TempDir,
@@ -28,14 +30,32 @@ struct World {
     layout: MasterLayout,
 }
 
+pub fn on_another_drive() -> tempfile::TempDir {
+    let drive = if cfg!(windows) {
+        std::env::var_os("DJ_ORGANIZER_TEST_DRIVE").expect("DJ_ORGANIZER_TEST_DRIVE")
+    } else {
+        "/dev/shm".into()
+    };
+    tempfile::tempdir_in(drive).unwrap()
+}
+
+fn names_in(dir: &Path) -> Vec<Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| path_bytes(e.unwrap().file_name().as_ref()).to_vec())
+        .collect()
+}
+
 type Manifest = BTreeMap<PathBuf, [u8; 32]>;
 
+/// Everything but the library's own folder: Windows lets nobody read its lock file while it is open.
 fn tree(root: &Path) -> Manifest {
     if !root.exists() {
         return Manifest::new();
     }
     walkdir::WalkDir::new(root)
         .into_iter()
+        .filter_entry(|e| e.file_name() != ".dj-organizer")
         .map(Result::unwrap)
         .filter(|e| e.file_type().is_file())
         .map(|e| (e.path().to_owned(), hash_file(e.path()).unwrap()))
@@ -70,10 +90,7 @@ impl World {
     /// Everything on disk except the database and the lists.
     fn music(&self) -> Manifest {
         let mut m = tree(self.dir.path().canonicalize().unwrap().as_path());
-        m.retain(|p, _| {
-            !p.starts_with(self.layout.root().join(".dj-organizer"))
-                && !p.starts_with(self.layout.playlists())
-        });
+        m.retain(|p, _| !p.starts_with(self.layout.playlists()));
         m
     }
     fn open(&self) -> Session {
@@ -118,7 +135,8 @@ impl World {
         let mut out = BTreeMap::new();
         for e in fs::read_dir(self.layout.playlists()).into_iter().flatten() {
             let p = e.unwrap().path();
-            let l = dj_organizer_export::m3u8::read(&p, Path::new("/")).unwrap();
+            let l =
+                dj_organizer_export::m3u8::read(&p, self.src.ancestors().last().unwrap()).unwrap();
             assert_eq!(l.rejected, [""; 0]);
             for f in &l.entries {
                 assert!(f.is_file(), "{} in {}", f.display(), p.display());
@@ -211,11 +229,12 @@ fn collection(w: &World) -> usize {
     for (i, n) in odd.iter().enumerate() {
         let i = i as u64;
         let mut at = PathBuf::from("odd ");
-        at.push(OsStr::from_bytes(n));
+        at.push(bytes_path(n.to_vec()));
         let music = flac(2000 + i, 200, &[]);
         fs::create_dir_all(w.src.join("odd ")).unwrap();
-        // NTFS cannot hold a name that is not Unicode.
-        if fs::write(w.src.join(at), &music).is_err() {
+        // NTFS cannot hold a name that is not Unicode, and Windows has more names that are none.
+        let written = fs::write(w.src.join(at), &music);
+        if written.is_err() || !names_in(&w.src.join("odd ")).contains(&n.to_vec()) {
             w.put(format!("odd /replaced {i}.flac"), &music);
         }
     }
@@ -250,7 +269,12 @@ fn a_whole_collection_there_and_back() {
         r.warnings
     );
     assert_eq!(w.scan(&mut s).read, 0);
-    let imported = w.import_all_but_line_break(&mut s);
+    // One name in the collection has a line break, which a list cannot hold until the file is renamed.
+    // Windows has no such names.
+    let line_break =
+        usize::from(names_in(&w.src.join("odd ")).contains(&b"line\nbreak.flac".to_vec()));
+    assert!(cfg!(windows) || line_break == 1);
+    let imported = w.import_all_but(&mut s, line_break);
     assert_eq!(imported, 14);
     let (lists, rows) = (w.lists(), w.rows(&s));
 
@@ -287,12 +311,14 @@ fn a_whole_collection_there_and_back() {
         );
     }
     // Copies keep their original path.
-    let q = w.layout.quarantine(r.run);
-    assert!(
-        q.join(w.src.strip_prefix("/").unwrap())
-            .join("retagged/50.flac")
-            .is_file()
-    );
+    let copy = w.src.join("retagged/50.flac");
+    let kept = if cfg!(windows) {
+        quarantine_path(&w.layout, r.run, &copy)
+    } else {
+        let q = w.layout.quarantine(r.run);
+        q.join(copy.strip_prefix("/").unwrap())
+    };
+    assert!(kept.is_file());
 
     // All lists exist, are as long as before and play the same audio.
     let moved = w.lists();
@@ -304,7 +330,7 @@ fn a_whole_collection_there_and_back() {
         );
         assert_eq!(
             files.len(),
-            lists[name].len() + usize::from(name == "music - odd"),
+            lists[name].len() + if name == "music - odd" { line_break } else { 0 },
             "{name}"
         );
     }
@@ -325,13 +351,12 @@ fn a_whole_collection_there_and_back() {
 }
 
 impl World {
-    /// One name in the collection has a line break, which a list cannot hold until the file is renamed.
-    fn import_all_but_line_break(&self, s: &mut Session) -> usize {
+    fn import_all_but(&self, s: &mut Session, left_out: usize) -> usize {
         let r =
             playlists::import(&mut s.lib, &self.layout, std::slice::from_ref(&self.src)).unwrap();
         assert_eq!(r.warnings, [""; 0]);
         let p = playlists::write_all(s.lib.conn(), &self.layout).unwrap();
-        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p.len(), left_out, "{p:?}");
         r.lists.len()
     }
 
@@ -420,6 +445,10 @@ fn a_crash_at_any_point_loses_nothing() {
             }
         }
     }
+    #[cfg(windows)]
+    // link: 3 steps, copy: 4; undo has no journalled step.
+    assert_eq!(crashes, (3 * 2 + 4 * 3) * 4 + (2 * 2 + 3 * 3) * 4);
+    #[cfg(unix)]
     // rename: 2 steps, link: 3, reserve: 3, copy: 4, copy + reserve: 5; undo has no journalled step.
     assert_eq!(crashes, (2 + 3 + 3 + 4 + 5) * 4 + (1 + 2 + 2 + 3 + 4) * 4);
 }
@@ -495,11 +524,15 @@ fn copies_stay_when_the_keeper_is_gone_or_changed() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "making links needs administrator rights, check.yml runs it"
+)]
 fn hard_links_and_symlinks_are_not_copies() {
     let w = World::new();
     let a = w.song("A/1.flac", 1, "Umek", "One");
     fs::hard_link(&a, w.src.join("2.flac")).unwrap();
-    std::os::unix::fs::symlink(&a, w.src.join("3.flac")).unwrap();
+    symlink(&a, &w.src.join("3.flac"));
     let mut s = w.open();
     w.scan(&mut s);
     let f = w.find(&mut s);
@@ -561,12 +594,16 @@ fn an_occupied_name_is_never_overwritten() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "making links needs administrator rights, check.yml runs it"
+)]
 fn a_symlink_in_tracks_leads_nowhere() {
     let w = World::small();
     let outside = w.dir.path().join("outside");
     fs::create_dir(&outside).unwrap();
     fs::create_dir(w.layout.tracks()).unwrap();
-    std::os::unix::fs::symlink(&outside, w.layout.tracks().join("Umek")).unwrap();
+    symlink(&outside, &w.layout.tracks().join("Umek"));
     let mut s = w.open();
     w.scan(&mut s);
     let r = w.organize(&mut s).unwrap();
@@ -658,9 +695,13 @@ fn purge_deletes_only_replaced_copies() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "needs a second drive: DJ_ORGANIZER_TEST_DRIVE=<for example S:\\>"
+)]
 fn another_file_system_and_back() {
     let w = World::small();
-    let far = tempfile::tempdir_in("/dev/shm").unwrap();
+    let far = on_another_drive();
     let far = far.path().canonicalize().unwrap();
     let a = far.join("far.flac");
     fs::write(&a, flac(5, 200, &[("ARTIST", "Far"), ("TITLE", "Away")])).unwrap();

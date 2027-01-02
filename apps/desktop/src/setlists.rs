@@ -2,15 +2,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
     fs,
-    os::unix::ffi::OsStringExt,
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, ensure};
 use dj_organizer_analysis as analysis;
 use dj_organizer_core::{
+    paths,
     rusqlite::{Connection, OptionalExtension},
     shown_name,
 };
@@ -157,7 +156,8 @@ impl Files {
     }
 
     fn by_path(&self, dir: &Path, line: &Line) -> Option<&File> {
-        let own = |bytes: Vec<u8>| PathBuf::from(OsString::from_vec(bytes));
+        // A whole path in a list is one that a person or another program wrote.
+        let own = |bytes| paths::given(bytes_path(bytes));
         [
             line.raw.clone(),
             line.text.clone().into_bytes(),
@@ -307,7 +307,7 @@ impl App {
 
     pub(crate) fn open_list_file(&self, a: FileArgs) -> anyhow::Result<Value> {
         let conn = self.library()?;
-        let path = PathBuf::from(&a.path);
+        let path = paths::typed(&a.path);
         ensure!(
             path.is_absolute() && is_list(&path),
             "Choose a playlist file that ends in .m3u or .m3u8."

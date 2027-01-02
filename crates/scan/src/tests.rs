@@ -1,7 +1,10 @@
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::fs;
 
 use super::*;
-use crate::testfiles::{flac, mp3};
+use crate::{
+    testfiles::{flac, mp3, symlink},
+    testlocks::Closed,
+};
 
 struct Setup {
     dir: tempfile::TempDir,
@@ -87,9 +90,7 @@ fn a_second_scan_opens_no_file() {
     let a = s.put("a.flac", &flac(1, 200, &[]));
     let bad = s.put("bad.mp3", b"this is not music");
     assert_eq!(s.scan().read, 2);
-    for p in [&a, &bad] {
-        fs::set_permissions(p, fs::Permissions::from_mode(0o0)).unwrap();
-    }
+    let _closed = [&a, &bad].map(|p| Closed::new(p));
     let r = s.scan();
     assert_eq!((r.read, r.unchanged, r.broken, r.missing), (0, 2, 1, 0));
     assert_eq!(s.get::<Option<String>>("scan_error", &a), None);
@@ -119,9 +120,9 @@ fn a_changed_file_is_read_again_and_loses_its_hashes() {
 fn an_unreadable_file_is_tried_again() {
     let mut s = Setup::new();
     let a = s.put("a.flac", &flac(1, 200, &[]));
-    fs::set_permissions(&a, fs::Permissions::from_mode(0o0)).unwrap();
+    let closed = Closed::new(&a);
     assert_eq!(s.scan().broken, 1);
-    fs::set_permissions(&a, fs::Permissions::from_mode(0o644)).unwrap();
+    drop(closed);
     let r = s.scan();
     assert_eq!((r.read, r.broken), (1, 0));
 }
@@ -183,8 +184,9 @@ fn unmounted_or_unreadable_places_mark_nothing_missing() {
     let drive = s.root().join("drive");
     let a = s.put("drive/a.flac", &flac(1, 200, &[]));
     let b = s.put("other/b.flac", &flac(2, 200, &[]));
-    let mounted = Mounts::new(vec!["/".into(), drive.clone()]);
-    let unmounted = Mounts::new(vec!["/".into()]);
+    let top = s.root().ancestors().last().unwrap().to_owned();
+    let mounted = Mounts::new(vec![top.clone(), drive.clone()]);
+    let unmounted = Mounts::new(vec![top]);
     s.scan_with(&[s.root()], mounted.clone());
 
     // The drive is gone, its folder is empty, the rest of the root is there.
@@ -205,22 +207,27 @@ fn unmounted_or_unreadable_places_mark_nothing_missing() {
     // A folder without read permission.
     let other = b.parent().unwrap();
     s.put("c.flac", &flac(3, 200, &[]));
-    fs::set_permissions(other, fs::Permissions::from_mode(0o0)).unwrap();
+    let closed = Closed::new(other);
     let r = s.scan_with(&[s.root()], unmounted);
-    fs::set_permissions(other, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(closed);
     assert_eq!(r.missing, 0);
     assert_eq!(s.get::<String>("state", &b), "present");
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "making links needs administrator rights, check.yml runs it"
+)]
 fn symlinks_are_not_followed() {
     let mut s = Setup::new();
     let a = s.put("a.flac", &flac(1, 200, &[]));
-    std::os::unix::fs::symlink(&a, s.root().join("b.flac")).unwrap();
-    std::os::unix::fs::symlink(s.root(), s.root().join("loop")).unwrap();
+    symlink(&a, &s.root().join("b.flac"));
+    symlink(&s.root(), &s.root().join("loop"));
     assert_eq!(s.scan().found, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn names_that_are_not_utf8_work() {
     let mut s = Setup::new();

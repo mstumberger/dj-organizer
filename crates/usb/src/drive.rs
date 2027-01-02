@@ -246,7 +246,7 @@ impl Approved {
     }
 
     /// Loop devices are always refused by [`judge`], so the test on an image needs this.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(crate) fn for_test(identity: Identity) -> Self {
         Self(identity)
     }

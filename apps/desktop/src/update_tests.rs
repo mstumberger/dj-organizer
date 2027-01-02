@@ -1,15 +1,12 @@
 //! When an update may happen and what is kept over the restart. The network is made up, and so are the
-//! tools of the system (crates/update/tests/updates/fake-deb); nothing is ever installed.
-
-#![cfg(target_os = "linux")]
+//! tools of the system (crates/update/tests/updates/fake-deb); nothing is ever installed. On Windows no
+//! password is asked for, and the installer would start only when the window ends the program.
 
 use std::{
     collections::HashMap,
     fs,
-    os::unix::fs::symlink,
     path::Path,
     sync::{Arc, Mutex},
-    thread,
     time::Duration,
 };
 
@@ -31,7 +28,11 @@ use crate::{
 
 const LATEST: &str = "https://api.github.com/repos/mstumberger/dj-organizer/releases/latest";
 const FILES: &str = "https://github.com/mstumberger/dj-organizer/releases/download/v1.0.3";
-const DEB: &str = "dj-organizer_1.0.3_amd64.deb";
+const ASSET: &str = if cfg!(windows) {
+    "dj-organizer_1.0.3_x64-setup.exe"
+} else {
+    "dj-organizer_1.0.3_amd64.deb"
+};
 const PACKAGE: &[u8] = b"!<arch>\npackage";
 
 type OnGet = Box<dyn Fn(&str) + Send>;
@@ -69,6 +70,37 @@ fn now() -> i64 {
     1_798_286_824
 }
 
+/// The system says that its package has put the program here.
+#[cfg(target_os = "linux")]
+fn installed(f: &Fixture, program: &Path) -> System {
+    use std::os::unix::fs::symlink;
+
+    symlink("/bin/true", f.path("new")).unwrap();
+    let fakes =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/update/tests/updates/fake-deb");
+    for name in ["pkexec", "dpkg-query"] {
+        symlink(fakes.join(name), f.path("tools").join(name)).unwrap();
+    }
+    fs::write(f.path("tools/state"), "installed").unwrap();
+    let owner = format!("dj-organizer: {}\n", program.display());
+    fs::write(f.path("tools/owner"), owner).unwrap();
+    System {
+        program: program.to_owned(),
+        dpkg_query: f.path("tools/dpkg-query"),
+        pkexec: f.path("tools/pkexec"),
+    }
+}
+
+/// The registry names the uninstaller beside the program.
+#[cfg(windows)]
+fn installed(_: &Fixture, program: &Path) -> System {
+    let uninstaller = program.with_file_name("uninstall.exe");
+    fs::write(&uninstaller, "x").unwrap();
+    System {
+        uninstaller: Some(format!("\"{}\"", uninstaller.display())),
+    }
+}
+
 /// A desktop whose program is installed, with the signed release v1.0.3.
 struct Desk {
     f: Fixture,
@@ -92,32 +124,24 @@ impl Desk {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let sums = format!("# dj-organizer v1.0.3\n{sum}  {DEB}\n");
+        let sums = format!("# dj-organizer v1.0.3\n{sum}  {ASSET}\n");
         web.put(&format!("{FILES}/SHA256SUMS.txt"), sums.as_bytes());
         web.put(
             &format!("{FILES}/SHA256SUMS.txt.sig"),
             key.sign(sums.as_bytes()).to_bytes(),
         );
-        web.put(&format!("{FILES}/{DEB}"), PACKAGE);
+        web.put(&format!("{FILES}/{ASSET}"), PACKAGE);
         let asset =
             |name: &str, size: usize| json!({"name": name, "size": size, "state": "uploaded"});
         let release = json!({
             "tag_name": "v1.0.3", "draft": false, "prerelease": false, "body": "* New <b>pads</b>",
-            "assets": [asset(DEB, PACKAGE.len()), asset("SHA256SUMS.txt", 9), asset("SHA256SUMS.txt.sig", 64)],
+            "assets": [asset(ASSET, PACKAGE.len()), asset("SHA256SUMS.txt", 9), asset("SHA256SUMS.txt.sig", 64)],
         });
         web.put(LATEST, release.to_string());
 
-        symlink("/bin/true", f.path("new")).unwrap();
-        let program = f.path("program/desktop");
+        let program = f.path("program").join("desktop");
         fs::write(&program, "old").unwrap();
-        let fakes = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/update/tests/updates/fake-deb");
-        for name in ["pkexec", "dpkg-query"] {
-            symlink(fakes.join(name), f.path("tools").join(name)).unwrap();
-        }
-        fs::write(f.path("tools/state"), "installed").unwrap();
-        let owner = format!("dj-organizer: {}\n", program.display());
-        fs::write(f.path("tools/owner"), owner).unwrap();
+        let system = installed(&f, &program);
 
         let mut der = vec![
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -131,15 +155,11 @@ impl Desk {
             net: Box::new(web.clone()),
             key: PublicKey::from_pem(&pem),
             current: Version(1, 0, 2),
-            kind: Kind::Deb,
-            exe: Some(program.clone()),
+            kind: Kind::here().unwrap(),
+            exe: Some(program),
             cache: f.path("cache"),
             downloads: Some(f.path("downloads")),
-            system: System {
-                program,
-                dpkg_query: f.path("tools/dpkg-query"),
-                pkexec: f.path("tools/pkexec"),
-            },
+            system,
             loading: Mutex::default(),
         };
         let f = f.with(|app| app.with_updates(Some(engine)).updates_at(now));
@@ -162,14 +182,15 @@ impl Desk {
             .run("update_install", json!({"version": "1.0.3", "set": set}))
     }
 
+    /// Never on Windows.
     fn password_asked(&self) -> bool {
-        self.f.path("tools/arguments").exists()
+        self.f.path("tools").join("arguments").exists()
     }
 
     /// While the network is asked for the package.
     fn during_download(&self, then: impl Fn() + Send + 'static) {
         *self.web.then.lock().unwrap() = Some(Box::new(move |url| {
-            if url.ends_with(DEB) {
+            if url.ends_with(ASSET) {
                 then();
             }
         }));
@@ -211,7 +232,11 @@ fn the_daily_check_runs_once_and_can_be_switched_off() {
     let kept: Value = serde_json::from_slice(&fs::read(d.f.path("config.json")).unwrap()).unwrap();
     assert_eq!(kept["update_checked"], now());
     assert_eq!(kept["update_known"], "1.0.3");
-    assert_eq!(kept["home"], json!(d.f.path("DJ")));
+    let home = d.f.path("DJ");
+    assert_eq!(
+        kept["home"],
+        dj_organizer_core::paths::plain(home.to_str().unwrap())
+    );
 }
 
 #[test]
@@ -240,6 +265,7 @@ fn an_update_keeps_the_open_set_and_tells_the_news_once() {
     assert_eq!(done, Ok(json!({"restarts": true})));
     assert_eq!(steps.first().unwrap(), "Downloading");
     assert_eq!(steps.last().unwrap(), "Installing");
+    #[cfg(target_os = "linux")]
     assert_eq!(fs::read(d.f.path("tools/input")).unwrap(), PACKAGE);
     // The window ends the program: once.
     assert!(d.f.app.take_restart().is_some());
@@ -254,6 +280,25 @@ fn an_update_keeps_the_open_set_and_tells_the_news_once() {
             "- New <b>pads</b>".into()
         ))
     );
+}
+
+/// On Windows the installer opens the old version again when a program is in use.
+#[test]
+fn an_update_that_was_not_installed_is_told_and_offered_again() {
+    let f = Fixture::new();
+    let dir = f.path("");
+    dj_organizer_update::install::remember_news(&dir, Version(1, 0, 3), "- Pads");
+    // The set that was open, and what the last check found.
+    fs::write(dir.join("open-set.json"), r#"{"home":"/DJ"}"#).unwrap();
+    crate::settings::save(&dir.join("config.json"), "update_known", json!("1.0.3")).unwrap();
+    let d = Desk::from(f);
+    let view = d.f.ok("update", json!({}));
+    assert_eq!(view["news"], json!({"updated": false, "version": "1.0.3"}));
+    assert_eq!(view["newer"], "1.0.3");
+    assert_eq!(d.f.ok("kept_set", json!({})), json!({"home": "/DJ"}));
+    d.f.ok("update_seen", json!({}));
+    let d = d.offered();
+    assert_eq!(d.install(), Ok(json!({"restarts": true})));
 }
 
 #[test]
@@ -337,6 +382,7 @@ fn what_starts_during_the_download_is_not_interrupted() {
     assert_eq!(d.asked(), asked);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn while_the_system_installs_nothing_starts_and_the_window_stays() {
     let f = Fixture::new();
@@ -344,11 +390,11 @@ fn while_the_system_installs_nothing_starts_and_the_window_stays() {
     let d = Desk::from(f).offered();
     d.f.ok("deck_load", json!({"deck": 0, "id": ids[0]}));
     fs::write(d.f.path("tools/wait"), "").unwrap();
-    let done = thread::scope(|s| {
+    let done = std::thread::scope(|s| {
         let update = s.spawn(|| d.install());
         while !d.password_asked() {
             assert!(!update.is_finished());
-            thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(d.f.app.keeps_window_open());
         let why = d.f.refused("scan", json!({"folders": [d.f.path("music")]}));
@@ -388,13 +434,14 @@ fn a_cancelled_download_changes_nothing() {
     assert_eq!(d.install(), Ok(json!({"restarts": true})));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_refused_password_leaves_the_package_for_the_user() {
     let d = Desk::new().offered();
     fs::write(d.f.path("tools/code"), "126").unwrap();
     let done = d.install().unwrap();
-    assert_eq!(done["saved"], json!(d.f.path("downloads").join(DEB)));
-    assert_eq!(done["command"], format!("sudo apt install ./{DEB}"));
+    assert_eq!(done["saved"], json!(d.f.path("downloads").join(ASSET)));
+    assert_eq!(done["command"], format!("sudo apt install ./{ASSET}"));
     assert!(done["why"].as_str().unwrap().contains("not confirmed"));
     assert!(d.f.app.take_restart().is_none() && !d.f.app.keeps_window_open());
     assert!(!d.f.path("update.json").exists() && !d.f.path("open-set.json").exists());
@@ -406,7 +453,7 @@ fn an_unsafe_release_or_another_version_is_not_installed() {
     let why = d.f.refused("update_install", json!({"version": "1.0.4"}));
     assert!(why.contains("not offered"), "{why}");
     d.web
-        .put(&format!("{FILES}/{DEB}"), &b"!<arch>\nplanted"[..]);
+        .put(&format!("{FILES}/{ASSET}"), &b"!<arch>\nplanted"[..]);
     let why = d.install().unwrap_err();
     assert!(why.contains("not safe"), "{why}");
     assert!(!d.password_asked());
@@ -416,7 +463,11 @@ fn an_unsafe_release_or_another_version_is_not_installed() {
 #[test]
 fn a_program_that_was_not_installed_only_shows_the_page() {
     let d = Desk::new();
-    fs::write(d.f.path("tools/state"), "not-installed").unwrap();
+    if cfg!(windows) {
+        fs::remove_file(d.f.path("program").join("uninstall.exe")).unwrap();
+    } else {
+        fs::write(d.f.path("tools/state"), "not-installed").unwrap();
+    }
     let view = d.offered();
     let shown = view.f.ok("update", json!({}));
     let why = shown["offer"]["why_not"].as_str().unwrap();

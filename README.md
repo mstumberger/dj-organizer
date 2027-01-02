@@ -28,9 +28,36 @@ cargo build --release -p dj-organizer -p dj-organizer-desktop
 
 `dj-organizer-desktop` is the window, `dj-organizer` the command line. `dj-organizer-cdj` writes the sticks and must be next to them.
 
+## Windows
+
+It works on Windows 10 and 11 (x64). Build with the MSVC toolchain of Rust; the bridge also needs Strawberry Perl and NASM, for the OpenSSL inside it:
+
+```powershell
+cargo build --release -p dj-organizer -p dj-organizer-desktop
+cd bridge; cargo build --release; cd ..
+mkdir programs; copy target\release\dj-organizer.exe, target\release\dj-organizer-desktop.exe, bridge\target\release\dj-organizer-cdj.exe programs
+packaging\windows\build-installer.ps1 programs dist
+```
+
+The last line needs Node and makes `dj-organizer_<version>_x64-setup.exe`. It installs for one user, without administrator rights. Removing the program leaves the music, the library
+and the settings where they are.
+
+What is different there:
+
+- The master folder is `DJ` in your user folder until you choose another. Settings are in `%APPDATA%\dj-organizer`.
+- A stick is what Windows calls a removable drive. It must have FAT32 for an export; USB hard disks are not offered.
+- Formatting and ejecting are not there yet. Format in Windows Explorer with FAT32 and an allocation unit of 32 kilobytes, and use "Safely Remove Hardware" before you unplug the stick.
+- While `dj-organizer` runs in a console, an update installs nothing: the window comes back with the old version and says so. Update again when the command has ended.
+- A file that another program has open is not moved; it is reported and stays where it is.
+- A file name that is not valid Unicode is reported and left out.
+- Tracks from another drive are copied, compared and only then removed. What NTFS keeps beside a file (alternate data streams) is not copied.
+
+Next: formatting needs an administrator process that partitions the whole drive (MBR, FAT32 also above 32 GB) after the same checks as on Linux, with the drive's
+serial number and bus from Windows; ejecting needs the volume to be locked, dismounted and switched off. Both take system calls that need `unsafe` code or a helper program.
+
 ## Order of work
 
-The master folder is `--home`, or `DJ_ORGANIZER_HOME`, or `/mnt/wd2tb/DJ`. It must exist.
+The master folder is `--home`, or `DJ_ORGANIZER_HOME`, or `/mnt/wd2tb/DJ`, on Windows `DJ` in your user folder. It must exist.
 
 | Step | Command | Changes music files |
 |---|---|---|

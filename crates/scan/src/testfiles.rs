@@ -54,3 +54,14 @@ pub fn mp3(seed: u64, seconds: usize, artist: &str, title: &str) -> Vec<u8> {
     }
     f
 }
+
+pub fn symlink(to: &std::path::Path, at: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).unwrap();
+    #[cfg(windows)]
+    if to.is_dir() {
+        std::os::windows::fs::symlink_dir(to, at).unwrap();
+    } else {
+        std::os::windows::fs::symlink_file(to, at).unwrap();
+    }
+}

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use dj_organizer_core::paths::plain;
 use unicode_normalization::UnicodeNormalization;
 
 /// Turns any text into one valid file or folder name. `None` when nothing usable is left.
@@ -57,7 +58,8 @@ fn is_unprintable(c: char) -> bool {
 
 /// For the terminal: no escape sequences from tags or file names.
 pub fn printable(text: &str) -> String {
-    text.chars()
+    plain(text)
+        .chars()
         .map(|c| if is_unprintable(c) { '?' } else { c })
         .collect()
 }

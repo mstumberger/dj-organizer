@@ -1,7 +1,6 @@
-use std::os::unix::fs::PermissionsExt;
-
 use super::*;
 use dj_organizer_analysis::prepare;
+use dj_organizer_core::paths::path_bytes;
 
 /// Kicks at 120 BPM as WAV.
 fn wav(path: &Path, seconds: u32, tone: f32) {
@@ -26,12 +25,11 @@ fn wav(path: &Path, seconds: u32, tone: f32) {
 }
 
 fn add(lib: &Library, path: &Path, grid: Option<(f64, f64, Option<&str>)>) -> i64 {
-    use std::os::unix::ffi::OsStrExt;
     let size = fs::metadata(path).map_or(0, |m| m.len() as i64);
     lib.conn()
         .execute(
             "INSERT INTO files(path, size, mtime_ns, duration_ms) VALUES (?1, ?2, 0, 20000)",
-            params![path.as_os_str().as_bytes(), size],
+            params![path_bytes(path), size],
         )
         .unwrap();
     let id = lib.conn().last_insert_rowid();
@@ -133,17 +131,22 @@ fn plan_refuses_what_a_stick_cannot_hold() {
             [gone],
         )
         .unwrap();
-    let latin = dir
-        .path()
-        .join(std::ffi::OsString::from_vec(b"\xe8.wav".to_vec()));
-    fs::write(&latin, b"x").unwrap();
+    #[cfg(unix)]
+    let latin = {
+        let path = dir.path().join(bytes_path(b"\xe8.wav".to_vec()));
+        fs::write(&path, b"x").unwrap();
+        path
+    };
     for (name, file) in [
         ("huge", add(&lib, &huge, grid)),
         ("none", add(&lib, &dir.path().join("none.wav"), grid)),
         ("moved", gone),
         ("nogrid", add(&lib, &make("nogrid.wav"), None)),
         ("ogg", add(&lib, &make("a.ogg"), grid)),
+        // Windows has no such names.
+        #[cfg(unix)]
         ("newline", add(&lib, &make("a\nb.wav"), grid)),
+        #[cfg(unix)]
         ("latin", add(&lib, &latin, grid)),
         (
             "badkey",
@@ -313,6 +316,16 @@ fn damaged_databases_are_errors() {
 }
 
 /// A stand-in for the program that prints `answer`.
+#[cfg(windows)]
+fn fake(dir: &Path, answer: &str, status: i32) -> Bridge {
+    let program = dir.join("fake.cmd");
+    fs::write(dir.join("answer"), answer).unwrap();
+    let script = format!("@echo off\r\ntype \"%~dp0answer\"\r\nexit {status}\r\n");
+    fs::write(&program, script).unwrap();
+    Bridge::new(program)
+}
+
+#[cfg(unix)]
 fn fake(dir: &Path, answer: &str, status: i32) -> Bridge {
     let program = dir.join("fake");
     fs::write(dir.join("answer"), answer).unwrap();
@@ -321,6 +334,7 @@ fn fake(dir: &Path, answer: &str, status: i32) -> Bridge {
         dir.join("answer").display()
     );
     fs::write(&program, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     Bridge::new(program)
 }

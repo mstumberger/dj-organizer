@@ -7,6 +7,9 @@
 //! mode (`.onInstSuccess`). tauri-plugin-updater uses the same ones (src/config.rs, `nsis_args`). The
 //! template installs into the folder of the uninstaller named in the registry
 //! (`GetPreviousInstallLocation`), and closes the program when it still runs.
+//!
+//! While the command line program or the bridge is in use, packaging/windows/hooks.nsh stops the
+//! installer before it changes anything and opens the old version again, which says so (`take_news`).
 
 use std::{
     fs::{self, File, OpenOptions},

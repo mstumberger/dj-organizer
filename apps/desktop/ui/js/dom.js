@@ -46,6 +46,13 @@ export function empty(title, text, ...actions) {
   return h('div', { class: 'empty' }, h('h2', {}, title), h('p', {}, text), h('div', { class: 'row' }, actions));
 }
 
+/** The folder a path from Rust lies in. A drive of Windows keeps its backslash. */
+export function folderOf(path) {
+  const sep = path.startsWith('/') ? '/' : '\\';
+  const folder = path.slice(0, path.lastIndexOf(sep));
+  return folder === '' || folder.endsWith(':') ? folder + sep : folder;
+}
+
 const BANDS = [WAVE_COLORS.low, WAVE_COLORS.mid, WAVE_COLORS.high];
 
 /** One column of a waveform: its three bands around the middle of `height` pixels from `top` on. */

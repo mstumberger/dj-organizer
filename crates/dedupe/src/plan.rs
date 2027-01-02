@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::{Path, PathBuf},
+    ffi::OsStr,
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 use dj_organizer_core::{Library, MasterLayout, rusqlite::Connection};
@@ -236,15 +237,30 @@ fn artist_title(t: &Track) -> Option<(String, String)> {
 /// The whole original path below the quarantine folder of the run, with names valid everywhere.
 pub fn quarantine_path(layout: &MasterLayout, run: i64, original: &Path) -> PathBuf {
     let mut out = layout.quarantine(run);
+    let mut push = |c: &OsStr| {
+        let raw = c.to_string_lossy();
+        let mut name = safe_name(&raw, 240, 240).unwrap_or_else(|| "_".into());
+        // Hidden folders are fine here; the path should stay recognisable.
+        if raw.starts_with('.') && name.starts_with('_') {
+            name.replace_range(..1, ".");
+        }
+        out.push(name);
+    };
     for c in original.components() {
-        if let std::path::Component::Normal(c) = c {
-            let raw = c.to_string_lossy();
-            let mut name = safe_name(&raw, 240, 240).unwrap_or_else(|| "_".into());
-            // Hidden folders are fine here; the path should stay recognisable.
-            if raw.starts_with('.') && name.starts_with('_') {
-                name.replace_range(..1, ".");
-            }
-            out.push(name);
+        match c {
+            Component::Normal(c) => push(c),
+            // Only Windows paths have one.
+            Component::Prefix(p) => match p.kind() {
+                Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
+                    push(OsStr::new(&char::from(d).to_string()))
+                }
+                Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                    push(server);
+                    push(share);
+                }
+                Prefix::Verbatim(name) | Prefix::DeviceNS(name) => push(name),
+            },
+            _ => {}
         }
     }
     out
@@ -283,13 +299,7 @@ mod tests {
         let mut n = Namer::load(d.path());
         let mut place = |path: &str, a: &str, b: &str| {
             let p = n.place(&t(path, a, b))?;
-            Some(
-                p.strip_prefix(d.path())
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_owned(),
-            )
+            Some(p.strip_prefix(d.path()).unwrap().to_owned())
         };
         for (path, artist, title, want) in [
             ("/a.MP3", "Umek", "Lanicor", "Umek/Umek - Lanicor.mp3"),
@@ -312,7 +322,7 @@ mod tests {
             ("/f.mp3", "...", "x", "_Unsorted/f.mp3"),
             ("/g.mp3", "CON", "a", "_CON/_CON - a.mp3"),
         ] {
-            assert_eq!(place(path, artist, title).as_deref(), Some(want));
+            assert_eq!(place(path, artist, title), Some(want.into()));
         }
     }
 
@@ -350,5 +360,15 @@ mod tests {
             quarantine_path(&l, 3, Path::new("/mnt/.a/../b/x: y.mp3")),
             Path::new("/dj/_quarantine/3/mnt/.a/b/x_ y.mp3")
         );
+        #[cfg(windows)]
+        for (from, to) in [
+            (r"\\?\C:\Vol.\x.mp3", "/dj/_quarantine/3/C/Vol/x.mp3"),
+            (
+                r"\\?\UNC\nas\music\x.mp3",
+                "/dj/_quarantine/3/nas/music/x.mp3",
+            ),
+        ] {
+            assert_eq!(quarantine_path(&l, 3, Path::new(from)), Path::new(to));
+        }
     }
 }

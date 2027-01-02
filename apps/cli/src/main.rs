@@ -8,7 +8,10 @@ mod tags;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use dj_organizer_core::MasterLayout;
+use dj_organizer_core::{
+    MasterLayout,
+    paths::{default_home, folder},
+};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -18,7 +21,7 @@ struct Cli {
         long,
         global = true,
         env = "DJ_ORGANIZER_HOME",
-        default_value = "/mnt/wd2tb/DJ"
+        default_value_os_t = default_home()
     )]
     home: PathBuf,
     #[command(subcommand)]
@@ -40,7 +43,7 @@ enum Command {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let layout = MasterLayout::new(cli.home);
+    let layout = MasterLayout::new(folder(cli.home));
     match cli.command {
         Command::Library(c) => library::run(&layout, c),
         Command::Music(c) => music::run(&layout, c),

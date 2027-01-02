@@ -3,8 +3,6 @@
 
 use std::{
     collections::HashMap,
-    ffi::OsString,
-    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -15,6 +13,7 @@ use dj_organizer_analysis::{
     prepare,
 };
 use dj_organizer_core::{
+    paths::{bytes_path, path_bytes},
     rusqlite::{self, Connection, OptionalExtension, Transaction, TransactionBehavior, params},
     structure::{Mark, Structure},
 };
@@ -112,7 +111,7 @@ impl CueBook {
             cues::store(&conn, *id, &k.cues)?;
             conn.execute(
                 "INSERT OR REPLACE INTO kept VALUES (?1, ?2, ?3)",
-                params![id, k.db.as_os_str().as_bytes(), k.path],
+                params![id, path_bytes(&k.db), k.path],
             )?;
         }
         Ok(())
@@ -130,7 +129,7 @@ impl CueBook {
             .collect::<Result<_, _>>()?;
         for (id, db, path) in kept {
             let known = Known {
-                db: PathBuf::from(OsString::from_vec(db)),
+                db: bytes_path(db),
                 path,
                 shift: 0.0,
                 parts: Structure::default(),

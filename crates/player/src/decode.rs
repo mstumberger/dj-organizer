@@ -180,8 +180,18 @@ mod tests {
         std::fs::write(&path, whole).unwrap();
         assert!(decode(&path, &go).is_ok());
         assert!(decode(&path, &AtomicBool::new(true)).is_err());
-        let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
-        let ours = open.filter_map(|e| std::fs::read_link(e.path()).ok());
-        assert_eq!(ours.filter(|p| p.starts_with(dir.path())).count(), 0);
+        #[cfg(unix)]
+        {
+            let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+            let ours = open.filter_map(|e| std::fs::read_link(e.path()).ok());
+            assert_eq!(ours.filter(|p| p.starts_with(dir.path())).count(), 0);
+        }
+        // Nobody may write to a file that is still open somewhere.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut alone = std::fs::OpenOptions::new();
+            alone.write(true).share_mode(0).open(&path).unwrap();
+        }
     }
 }

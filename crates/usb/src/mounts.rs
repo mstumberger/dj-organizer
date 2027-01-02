@@ -114,6 +114,16 @@ fn stick_in(path: &Path, mounts: &[Mount]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether this open volume may be the target of an export.
+pub fn takes_export(kind: &str, mount: &Path) -> bool {
+    kind == "vfat" && (mount.starts_with("/run/media") || mount.starts_with("/media"))
+}
+
+/// Drives with their names, where paths do not have one common top.
+pub fn drives() -> anyhow::Result<Vec<(PathBuf, String)>> {
+    Ok(Vec::new())
+}
+
 pub struct Space {
     pub total: u64,
     pub free: u64,

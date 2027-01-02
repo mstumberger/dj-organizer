@@ -6,7 +6,7 @@ use std::{
 };
 
 use dj_organizer_core::{
-    MasterLayout,
+    MasterLayout, paths,
     rusqlite::{Connection, Transaction, TransactionBehavior, params},
 };
 use dj_organizer_scan::files::bytes_path;
@@ -176,7 +176,7 @@ fn shared<'a>(files: impl Iterator<Item = &'a File>) -> PathBuf {
 /// the master folder, the home folder, or a folder one of these lies in.
 fn shared_name(base: &Path, mount: Option<&[u8]>, layout: &MasterLayout) -> Option<String> {
     let mount = mount.map(|m| bytes_path(m.to_owned()));
-    let home = std::env::home_dir();
+    let home = std::env::home_dir().map(|h| if cfg!(windows) { paths::folder(h) } else { h });
     let places = [mount.as_deref(), Some(layout.root()), home.as_deref()];
     if places.into_iter().flatten().any(|p| p.starts_with(base)) {
         return None;

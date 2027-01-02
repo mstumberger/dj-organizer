@@ -96,6 +96,11 @@ pub fn walk(root: &Path, excluded: &[PathBuf], seen: &mut dyn FnMut(&DirEntry, b
             Ok((e, meta))
         });
         match found {
+            // The library stores names as text; a repaired name would be the name of another file.
+            Ok((e, Some(_))) if cfg!(windows) && e.path().to_str().is_none() => {
+                let why = "skipped, its name is not valid Unicode; give it another name";
+                out.unreadable.push((e.into_path(), why.to_owned()));
+            }
             Ok((e, Some(m))) => out.files.push(Found {
                 path: e.into_path(),
                 size: m.len() as i64,

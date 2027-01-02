@@ -1,8 +1,7 @@
 //! Where a key comes from, and reading it from names and file tags.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader};
-use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -13,6 +12,7 @@ use lofty::probe::Probe;
 use lofty::tag::ItemKey;
 
 /// Linux O_NOATIME: reading must not even update the access date, on a stick or in the library.
+#[cfg(unix)]
 const O_NOATIME: i32 = 0o1000000;
 
 /// Opens a regular file for reading only.
@@ -21,12 +21,19 @@ pub(crate) fn open_quietly(path: &Path) -> io::Result<File> {
     if !path.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOATIME)
-        .open(path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let quiet = File::options()
+            .read(true)
+            .custom_flags(O_NOATIME)
+            .open(path);
         // Only the owner may ask for O_NOATIME.
-        .or_else(|_| File::open(path))
+        if quiet.is_ok() {
+            return quiet;
+        }
+    }
+    File::open(path)
 }
 
 /// Rows of older versions may name other sources; their keys are replaced by the next analysis.

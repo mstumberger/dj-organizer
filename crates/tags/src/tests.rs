@@ -1,6 +1,6 @@
 use std::{collections::HashSet, path::Path};
 
-use dj_organizer_core::{Library, MasterLayout, rusqlite::params};
+use dj_organizer_core::{Library, MasterLayout, paths, rusqlite::params};
 use dj_organizer_scan::files::path_bytes;
 
 use crate::{suggest::genres, *};
@@ -183,7 +183,8 @@ fn the_folder_all_files_share_is_suggested() {
 
 #[test]
 fn a_shared_folder_that_is_a_place_is_not_suggested() {
-    let home = std::env::home_dir().unwrap();
+    // As the library writes it.
+    let home = paths::folder(std::env::home_dir().unwrap());
     let home = home.to_str().unwrap();
     let above_home = Path::new(home).parent().unwrap().to_str().unwrap();
     for (shared, mount) in [
@@ -197,8 +198,10 @@ fn a_shared_folder_that_is_a_place_is_not_suggested() {
         ("/disk/Some One - An Album", "/disk"),
     ] {
         let lib = library();
-        on_drive(&lib, 1, &format!("{shared}/a.mp3"), mount);
-        on_drive(&lib, 2, &format!("{shared}/b.mp3"), mount);
+        for (id, name) in [(1, "a.mp3"), (2, "b.mp3")] {
+            let path = Path::new(shared).join(name);
+            on_drive(&lib, id, path.to_str().unwrap(), mount);
+        }
         suggest(lib.conn(), &MasterLayout::new("/disk/sets/DJ")).unwrap();
         assert_eq!(open_names(&lib), [""; 0], "{shared}");
     }

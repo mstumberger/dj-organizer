@@ -1,6 +1,6 @@
 //! Copies: show them, plan, apply, take back, delete.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, ensure};
 use dj_organizer_dedupe::{
@@ -216,7 +216,11 @@ impl App {
         let from = a
             .folders
             .iter()
-            .map(|d| PathBuf::from(d).canonicalize().context(d.clone()))
+            .map(|d| {
+                dj_organizer_core::paths::typed(d)
+                    .canonicalize()
+                    .context(d.clone())
+            })
             .collect::<Result<_, _>>()?;
         if self.compare(&mut s, false, report)?.is_none() {
             return Ok(json!({"cancelled": true}));

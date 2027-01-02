@@ -499,6 +499,8 @@ fn folders_are_listed_for_the_chooser() {
     assert_eq!(list["folders"].as_array().unwrap().len(), 1);
     assert_eq!(list["folders"][0]["name"], "b");
     f.refused("folders", json!({"path": "relative"}));
+    let up = f.ok("folders", json!({"path": list["parent"]}));
+    assert_eq!(up["path"], list["parent"]);
 }
 
 #[test]
@@ -812,7 +814,11 @@ fn an_expected_range_and_one_folder_can_be_chosen() {
             fast["new"].as_u64(),
             fast["all"].as_u64()
         ),
-        (f.path("music/fast").to_str(), Some(2), Some(2))
+        (
+            Some(dj_organizer_core::paths::plain(f.path("music/fast").to_str().unwrap()).as_str()),
+            Some(2),
+            Some(2)
+        )
     );
     f.refused("analyze", json!({"from": 145}));
     let why = f.refused("analyze", json!({"from": 165, "to": 145}));
@@ -950,4 +956,21 @@ fn a_new_master_folder_with_music_is_offered_for_a_scan() {
         f.ok("set_home", json!({"path": f.path("full")}))["offer_scan"],
         false
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn above_the_drives_is_their_list() {
+    let f = Fixture::new();
+    let c = f.ok("folders", json!({"path": r"C:\"}));
+    assert_eq!(c["path"], r"C:\");
+    // The page asks for "/" when it knows no better place.
+    for top in [c["parent"].clone(), json!("/"), json!("/mnt")] {
+        let list = f.ok("folders", json!({"path": top}));
+        assert_eq!(list["parent"], Value::Null);
+        let drives = list["folders"].as_array().unwrap();
+        assert!(drives.iter().any(|d| d["path"] == r"C:\"), "{list}");
+    }
+    let shown = f.ok("folders", json!({"path": f.path("music")}));
+    assert!(!shown.to_string().contains("?"), "{shown}");
 }
