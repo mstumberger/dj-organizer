@@ -57,7 +57,7 @@ const EMPTY_WORDS: [&str; 35] = [
 ];
 
 /// The names in a genre text: "(17)Hard Techno; Schranz/Techno" gives Rock, Hard Techno, Schranz, Techno.
-pub(crate) fn genres(text: &str) -> Vec<String> {
+pub fn genres(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     for part in text.split([';', '/', ',', '|', '\0']) {
         let mut rest = part.trim();

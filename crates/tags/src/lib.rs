@@ -11,7 +11,7 @@ use dj_organizer_core::rusqlite::{self, Connection};
 
 pub use saved::{Part, load_recipe, parts, recipes, save_recipe};
 pub use sources::{Filter, Out, Sources};
-pub use suggest::suggest;
+pub use suggest::{genres, suggest};
 pub use tags::{
     Tag, Tagged, accept, by_track, clean_name, create, delete, find, follow, list, merge, of,
     refuse, rename, set, suggested,

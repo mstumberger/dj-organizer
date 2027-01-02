@@ -28,6 +28,10 @@ rekordcrate = { version = "0.4", default-features = false }
 binrw = "0.15"
 fallible-iterator = "0.3"
 
+[target.'cfg(unix)'.dependencies]
+# The analysis steps back behind the window and the player, without unsafe code.
+rustix = { version = "1.1", features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 # Free memory without unsafe code (MIT); Linux has /proc for it.
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
