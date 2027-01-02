@@ -205,9 +205,9 @@ impl Player {
         self.serial.fetch_add(1, Relaxed) + 1
     }
 
-    /// `d` is 0 or 1. Gives the serial of the load.
+    /// `d` is 0 or 1. Gives the serial of the load. A running mix ends; the other deck plays on.
     pub fn load(&self, d: usize, track: &Arc<Track>) -> Result<u64, String> {
-        self.stop_mix();
+        self.leave_mix();
         let mut inner = locked(&self.inner);
         let l = inner.ready(self.serial(), track);
         let serial = l.serial;
@@ -231,7 +231,12 @@ impl Player {
 
     /// The same without waiting until it is done.
     pub fn post(&self, command: Command) -> Result<(), String> {
-        if self.mixing() && !matches!(command, Command::Master(_) | Command::Stop) {
+        if self.mixing()
+            && !matches!(
+                command,
+                Command::Master(_) | Command::Curve(_) | Command::Stop
+            )
+        {
             return Err("Stop the mix preview first.".into());
         }
         let mut inner = locked(&self.inner);
@@ -280,9 +285,39 @@ impl Player {
         }
         self.stop();
         self.open(&mut locked(&self.inner))?;
-        let old = locked(&self.mixer).replace(Mixer::start(self.clone(), source, from, whole));
+        let old =
+            locked(&self.mixer).replace(Mixer::start(self.clone(), source, from, whole, None));
         drop(old);
         Ok(())
+    }
+
+    /// The same, from the track on deck `on`, which is track `from` and just plays on.
+    pub fn take_over(
+        self: &Arc<Self>,
+        source: Box<dyn TrackSource>,
+        from: usize,
+        on: usize,
+    ) -> Result<(), String> {
+        if from + 1 >= source.count() {
+            return Err("No track comes after the one that plays.".into());
+        }
+        self.leave_mix();
+        self.open(&mut locked(&self.inner))?;
+        let new = Mixer::start(self.clone(), source, from, true, Some(on));
+        let old = locked(&self.mixer).replace(new);
+        drop(old);
+        Ok(())
+    }
+
+    /// Ends the mix. What plays goes on, and the decks are free for the hand.
+    pub fn leave_mix(&self) {
+        // Taken out first: see `stop_mix`.
+        let mixer = locked(&self.mixer).take();
+        if mixer.is_some() {
+            drop(mixer);
+            let _ = locked(&self.inner).send(Command::MixLeave);
+            self.wait();
+        }
     }
 
     pub fn style(&self) -> Style {
@@ -335,6 +370,29 @@ impl Player {
             incoming,
             after,
         }))?;
+        Ok(serial)
+    }
+
+    /// From the track on deck `on` into `incoming`.
+    pub(crate) fn send_take_over(
+        &self,
+        transition: Transition,
+        on: usize,
+        incoming: &Arc<Track>,
+    ) -> Result<u64, String> {
+        let mut inner = locked(&self.inner);
+        let incoming = inner.ready(self.serial(), incoming);
+        let serial = self.serial();
+        inner.send(Command::MixFrom(
+            on,
+            Program {
+                serial,
+                transition,
+                outgoing: None,
+                incoming,
+                after: None,
+            },
+        ))?;
         Ok(serial)
     }
 
