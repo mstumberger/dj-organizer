@@ -1,5 +1,6 @@
 //! dj-organizer: one master folder, rising harmonic sets, CDJ sticks.
 
+mod files;
 mod library;
 mod music;
 mod stick;
@@ -36,6 +37,8 @@ enum Command {
     Music(music::Command),
     #[command(flatten)]
     Stick(stick::Command),
+    #[command(flatten)]
+    Files(files::Command),
     /// Tags of tracks, for sets from one kind of music.
     #[command(subcommand)]
     Tags(tags::Command),
@@ -48,6 +51,7 @@ fn main() -> anyhow::Result<()> {
         Command::Library(c) => library::run(&layout, c),
         Command::Music(c) => music::run(&layout, c),
         Command::Stick(c) => stick::run(&layout, c),
+        Command::Files(c) => files::run(&layout, c),
         Command::Tags(c) => tags::run(&layout, c),
     }
 }
