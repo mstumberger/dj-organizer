@@ -100,7 +100,7 @@ fn mpeg(r: &mut (impl Read + Seek), start: u64, len: u64) -> io::Result<Option<A
     }))
 }
 
-fn skip_id3v2(r: &mut (impl Read + Seek), len: u64) -> io::Result<u64> {
+pub(crate) fn skip_id3v2(r: &mut (impl Read + Seek), len: u64) -> io::Result<u64> {
     let mut pos = 0;
     while pos + 10 <= len {
         let h: [u8; 10] = read_at(r, pos)?;
