@@ -77,6 +77,10 @@ nav ol button[aria-current] { border-left-color: var(--accent); background: var(
   text-align: left;
   white-space: normal;
 }
+.about { margin: 0 0.6rem 0.6rem; background: none; border-color: transparent; color: var(--dim); font-size: 0.85rem; text-align: left; white-space: normal; }
+.about.newer { border-color: var(--accent); color: var(--accent); }
+.about-box progress { width: 100%; accent-color: var(--accent); }
+.notes { margin: 0.4rem 0; padding: 0.5rem 0.7rem; max-height: 40vh; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .full-screen { margin: 0.6rem 0.6rem 0; white-space: normal; }
 .skip { position: absolute; left: -100rem; }
 .skip:focus { left: 0.5rem; top: 0.5rem; background: var(--panel); padding: 0.5rem; z-index: 2; }

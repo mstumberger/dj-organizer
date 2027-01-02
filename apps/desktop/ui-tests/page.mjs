@@ -124,6 +124,7 @@ globalThis.document = Object.assign(new Node(), {
 globalThis.window = globalThis;
 globalThis.devicePixelRatio = 1;
 globalThis.addEventListener = globalThis.removeEventListener = () => {};
+globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
 globalThis.CSS = { escape: (s) => s };
 globalThis.ResizeObserver = class {
   observe() {}

@@ -86,6 +86,13 @@ impl Fixture {
         f
     }
 
+    pub fn with(self, change: impl FnOnce(App) -> App) -> Self {
+        Self {
+            app: change(self.app),
+            ..self
+        }
+    }
+
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.path().canonicalize().unwrap().join(name)
     }

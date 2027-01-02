@@ -1,0 +1,11 @@
+Template: dj-organizer/menu
+Type: boolean
+Default: true
+Description: Add dj-organizer to the application menu?
+ The menu item starts the program from the application menu of the desktop.
+
+Template: dj-organizer/desktop-shortcut
+Type: boolean
+Default: true
+Description: Put a dj-organizer shortcut on the desktop?
+ The shortcut is created on the desktop of the user who installs the package.

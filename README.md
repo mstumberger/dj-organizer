@@ -2,6 +2,23 @@
 
 One master folder without duplicate tracks, playlists as lists, sets that rise in BPM and energy and stay in key, and USB sticks for CDJs.
 
+## Install
+
+Download the file for your system from the [newest release](https://github.com/mstumberger/dj-organizer/releases/latest).
+
+- **Ubuntu 22.04 or newer (x86-64):** open `dj-organizer_<version>_amd64.deb`, or `sudo apt install ./dj-organizer_<version>_amd64.deb` in its folder.
+  In a terminal it asks whether you want a menu item and a shortcut on the desktop. `sudo apt remove dj-organizer` takes it off again; your music and library stay.
+- **Windows 10 or 11 (x86-64):** run `dj-organizer_<version>_x64-setup.exe`. It installs for you only and needs no administrator.
+
+## Update
+
+At the start, at most once a day, dj-organizer asks GitHub for the newest version; it sends nothing about you or your music. The version at the bottom left opens the
+window where you turn that off, check by hand and update. An update never starts while music plays or a job runs. It saves everything, restarts the program and brings
+back the open set. On Linux the system asks for your password, on Windows nothing is asked.
+
+Only a version signed with the key of this project and higher than yours is installed. A program that did not come from the package or the installer, for example one
+you built, only shows that there is a new version.
+
 ## Build
 
 ```bash
@@ -66,6 +83,25 @@ F11 or the button on the left switches full screen; Escape leaves it once no sea
 On the command line: `dj-organizer build-set --minutes 60 --each 3:00 --tag Schranz --not-tag Hip-Hop --bpm-curve 0=150,60=160,100=152`.
 
 Keys come from dj-organizer's own analysis of the audio, unless you set one yourself. A key marked with `?` is one the analysis is not sure of: check it by ear. Keys in file tags are never used, only mentioned under `dj-organizer review`.
+
+## Publishing (maintainer)
+
+Once, before the first release:
+
+1. Make a key outside the repository: `openssl genpkey -algorithm ed25519 -out key.pem`
+2. Write its public half over `NO KEY`: `openssl pkey -in key.pem -pubout -out crates/update/public-key.txt`, and commit that file.
+3. Store the private half as a repository secret: `gh secret set RELEASE_SIGNING_KEY < key.pem`
+4. Keep a copy of `key.pem` in a safe place and nowhere else. Installed programs accept only this key: if it is lost, users download once by hand; if it leaks, make a
+   new pair and tell them to do the same.
+
+For every release:
+
+1. Raise the version in `Cargo.toml` (`[workspace.package]`) and in `bridge/Cargo.toml`, both also in their `Cargo.lock`. Only plain versions like `1.2.3` are offered as updates.
+2. **Actions - Release - Run workflow** with that version, for example `v1.2.3`. It tests, builds the package and the installer, signs `SHA256SUMS.txt`, checks the
+   signature with the key in the program and publishes one release. Without the secret or the public key it stops.
+
+Check a release by hand: `openssl pkeyutl -verify -rawin -pubin -inkey crates/update/public-key.txt -sigfile SHA256SUMS.txt.sig -in SHA256SUMS.txt`, then
+`sha256sum --ignore-missing -c SHA256SUMS.txt`. A package from programs you have built: `packaging/deb/build-deb.sh <folder with the three programs>`.
 
 ## Licence
 

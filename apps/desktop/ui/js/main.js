@@ -6,6 +6,7 @@ import { library } from './library.js';
 import { duplicates } from './duplicates.js';
 import { playlists } from './playlists.js';
 import { sets } from './sets.js';
+import { startUpdates } from './updates.js';
 import { usb } from './usb.js';
 
 const screens = [
@@ -81,3 +82,4 @@ document.addEventListener('keydown', (e) => {
 });
 
 await app.refresh(true);
+startUpdates();

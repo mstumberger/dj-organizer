@@ -19,6 +19,10 @@ fn read(config: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+pub(crate) fn load(config: &Path, key: &str) -> Option<Value> {
+    read(config).remove(key)
+}
+
 pub(crate) fn save(config: &Path, key: &str, value: Value) -> anyhow::Result<()> {
     let _one = locked(&WRITING);
     let mut all = read(config);

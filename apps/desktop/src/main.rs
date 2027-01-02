@@ -4,7 +4,8 @@ mod screen;
 
 use std::sync::Arc;
 
-use dj_organizer_desktop::{App, Progress, SoundCard, System, SystemPorts};
+use dj_organizer_desktop::{App, DRAWING, Progress, SoundCard, System, SystemPorts};
+use dj_organizer_update::Restart;
 use serde_json::Value;
 use tauri::{Manager, State, WindowEvent, ipc::Channel};
 
@@ -22,15 +23,35 @@ async fn api(
     }
     let app = app.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        app.dispatch(&cmd, args, &mut |p| {
+        let answer = app.dispatch(&cmd, args, &mut |p| {
             // A page that is gone needs no progress.
             let _ = on_progress.send(p);
-        })
+        });
+        match app.take_restart() {
+            Some(new) => restart(&window, &app, new),
+            None => answer,
+        }
     })
     .await
     .map_err(|_| {
         "Something went wrong inside dj-organizer. Restart it; nothing is lost.".to_owned()
     })?
+}
+
+/// Ends this program and starts the new version. When that fails the window comes back.
+fn restart(window: &tauri::WebviewWindow, app: &App, new: Restart) -> Result<Value, String> {
+    screen::closing(&window.as_ref().window());
+    let _ = window.hide();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match new.start(&args, &DRAWING) {
+        Ok(()) => window.app_handle().exit(0),
+        Err(why) => {
+            app.restart_failed();
+            let _ = window.show();
+            return Err(why.to_owned());
+        }
+    }
+    Ok(Value::Null)
 }
 
 /// Starts the program again with the page drawn by the processor. WebKit takes these only from
@@ -40,7 +61,7 @@ async fn api(
 fn draw_without_graphics_card() {
     use std::os::unix::process::CommandExt;
 
-    const DONE: &str = "DJ_ORGANIZER_DRAWING";
+    const DONE: &str = DRAWING[0];
     const MESA: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
     if std::env::var_os(DONE).is_some() {
         return;
@@ -88,7 +109,10 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let own = App::new(App::default_config(), Box::new(System), Box::new(SoundCard));
-            let own = Arc::new(own.with_midi(Box::new(SystemPorts::default())));
+            let own = own
+                .with_midi(Box::new(SystemPorts::default()))
+                .with_updates(App::real_updates());
+            let own = Arc::new(own);
             own.watch();
             app.manage(own);
             app.manage(screen::Shown::default());

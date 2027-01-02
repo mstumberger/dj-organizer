@@ -21,6 +21,7 @@ dj-organizer-usb = { path = "crates/usb" }
 dj-organizer-export = { path = "crates/export" }
 dj-organizer-player = { path = "crates/player" }
 dj-organizer-midi = { path = "crates/midi" }
+dj-organizer-update = { path = "crates/update" }
 anyhow = "1"
 blake3 = "1.8"
 clap = { version = "4.6", features = ["derive", "env"] }
