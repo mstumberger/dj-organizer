@@ -1,4 +1,8 @@
-use std::{fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+};
 
 use backend::{
     atomic_write::atomic_write_bytes,
@@ -12,20 +16,31 @@ use backend::{
     service::{BackendService, usb::staging},
 };
 
-use crate::{ExportRequest, Playlist, Res, Track, grid, progress, read, text};
+use crate::{
+    ExportRequest, Playlist, Res, Track,
+    cues::{Keeper, Kept},
+    grid, progress, read, text,
+};
 
 const DATABASES: [&str; 2] = ["export.pdb", "exportLibrary.db"];
 
 /// Writes the playlists. Other playlists, and tracks that leave a playlist, stay on the stick.
-pub fn export(req: &ExportRequest) -> Res<Vec<String>> {
+/// Returns warnings, and the cues of players that were kept.
+pub fn export(req: &ExportRequest) -> Res<(Vec<String>, Vec<Kept>)> {
     check(req)?;
     let mount = utf8(&req.mount)?;
     prepare_databases_dir(&req.mount)?;
     fs::create_dir_all(&req.data_dir).map_err(text)?;
+    let mut warnings = Vec::new();
+    let mut cues = Keeper::look(&req.mount, &req.data_dir, &mut warnings)?;
+    // Its copy of the stick's databases may be older than what `cues` wrote last time.
+    let cache = req.data_dir.join("usb_cache");
+    if cache.exists() {
+        fs::remove_dir_all(&cache).map_err(text)?;
+    }
     // Databases are changed in a local copy and replaced on the stick in one step.
     staging::init_cache_root(&req.data_dir);
     let service = BackendService::new(&req.data_dir).map_err(english)?;
-    let mut warnings = Vec::new();
 
     let playlist_ids = import(&service, req, &mut warnings)?;
     analyze(&service, req, &playlist_ids, &mut warnings)?;
@@ -75,8 +90,8 @@ pub fn export(req: &ExportRequest) -> Res<Vec<String>> {
             warnings.join("; ")
         ));
     }
-    number_bars(req)?;
-    Ok(warnings)
+    finish(req, &mut cues)?;
+    Ok((warnings, cues.kept))
 }
 
 fn english(e: BackendError) -> String {
@@ -114,6 +129,13 @@ fn check(req: &ExportRequest) -> Res<()> {
         }
         if !(t.bpm > 0.0 && t.bpm <= 655.0 && t.first_beat_ms >= 0.0 && t.first_beat_ms < 1e9) {
             return Err(format!("{path:?}: bad bpm or first beat"));
+        }
+        let slots: HashSet<u8> = t.cues.iter().map(|c| c.slot).collect();
+        if slots.len() != t.cues.len()
+            || slots.iter().any(|s| *s > 7)
+            || t.cues.iter().any(|c| c.name.chars().any(char::is_control))
+        {
+            return Err(format!("{path:?}: bad cues"));
         }
     }
     Ok(())
@@ -272,9 +294,10 @@ fn apply_grids(service: &BackendService, req: &ExportRequest, playlist_ids: &[St
     Ok(())
 }
 
-/// Corrects the beat numbers on the stick, see [`grid`].
-fn number_bars(req: &ExportRequest) -> Res<()> {
+/// Corrects the beat numbers on the stick, see [`grid`], and puts the cues there.
+fn finish(req: &ExportRequest, cues: &mut Keeper) -> Res<()> {
     let stick = read::read(&req.mount, &req.data_dir, Vec::new())?;
+    let mut rows = BTreeMap::new();
     for playlist in &req.playlists {
         let written = stick
             .playlists
@@ -282,31 +305,29 @@ fn number_bars(req: &ExportRequest) -> Res<()> {
             .find(|p| !p.is_folder && p.name == playlist.name)
             .filter(|p| p.tracks.len() == playlist.tracks.len())
             .ok_or_else(|| format!("playlist {:?} is not complete on the stick", playlist.name))?;
-        for (id, track) in written.tracks.iter().zip(tracks(req, playlist)) {
+        for (id, &track) in written.tracks.iter().zip(&playlist.tracks) {
             let row = stick.tracks.iter().find(|t| t.id == *id);
-            let row = row.ok_or("a playlist names a missing track")?;
-            let dat = on_stick(&req.mount, &row.analysis_path)?;
-            let ext = dat.with_extension("EXT");
-            let bytes = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
-            let (mut d, mut e) = (bytes(&dat)?, bytes(&ext)?);
-            let changed = grid::set_downbeat(&mut d, &mut e, track.first_beat_ms, track.bpm)
-                .map_err(|e| format!("{}: {e}", dat.display()))?;
-            if changed {
-                atomic_write_bytes(&dat, &d).map_err(text)?;
-                atomic_write_bytes(&ext, &e).map_err(text)?;
-            }
+            rows.insert(track, row.ok_or("a playlist names a missing track")?);
         }
     }
-    Ok(())
-}
-
-/// A path from the stick's database, which must stay on the stick.
-fn on_stick(mount: &Path, path: &str) -> Res<std::path::PathBuf> {
-    let bad = || format!("{path:?}: not a path on the stick");
-    let root = mount.canonicalize().map_err(text)?;
-    let full = root
-        .join(path.trim_start_matches('/'))
-        .canonicalize()
-        .map_err(|_| bad())?;
-    full.starts_with(&root).then_some(full).ok_or_else(bad)
+    let with_cues = rows
+        .iter()
+        .map(|(&i, row)| (row.path.as_str(), req.tracks[i].cues.as_slice()));
+    cues.announce(&req.mount, with_cues)?;
+    for (&i, row) in &rows {
+        let track = &req.tracks[i];
+        let dat = read::on_stick(&req.mount, &row.analysis_path)?;
+        let ext = dat.with_extension("EXT");
+        let bytes = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+        let (mut d, mut e) = (bytes(&dat)?, bytes(&ext)?);
+        let old = (d.clone(), e.clone());
+        grid::set_downbeat(&mut d, &mut e, track.first_beat_ms, track.bpm)
+            .map_err(|e| format!("{}: {e}", dat.display()))?;
+        cues.apply(i, &row.path, &track.cues, &mut d, &mut e);
+        if (&d, &e) != (&old.0, &old.1) {
+            atomic_write_bytes(&dat, &d).map_err(text)?;
+            atomic_write_bytes(&ext, &e).map_err(text)?;
+        }
+    }
+    cues.finish(&req.mount, &req.data_dir)
 }

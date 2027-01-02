@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use dj_organizer_analysis::prepare;
 
 /// Kicks at 120 BPM as WAV.
 fn wav(path: &Path, seconds: u32, tone: f32) {
@@ -169,6 +170,67 @@ fn plan_refuses_what_a_stick_cannot_hold() {
     }
 }
 
+/// Stores cues of (pad, seconds, name, colour) as the analysis does.
+fn cues(lib: &Library, file: i64, list: &[(u8, f64, &str, Option<u32>)]) {
+    let conn = lib.conn();
+    prepare(conn).unwrap();
+    let mut cues = library_cues::Cues::default();
+    for &(slot, at, name, color) in list {
+        cues.set(slot, at);
+        cues.rename(slot, name);
+        cues.color(slot, color);
+    }
+    library_cues::store(conn, file, &cues).unwrap();
+}
+
+#[test]
+fn plan_takes_the_cues_and_counts_tracks_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    let ids: Vec<i64> = ["a.wav", "b.wav", "c.wav"]
+        .iter()
+        .map(|n| {
+            wav(&dir.path().join(n), 1, 200.0);
+            add(&lib, &dir.path().join(n), Some((140.0, 10.0, None)))
+        })
+        .collect();
+    playlist(&lib, "P", &ids);
+    let go = || plan(&lib, &names(&["P"])).unwrap();
+    let note = |job: &Job| {
+        job.notes
+            .iter()
+            .find(|n| n.contains("without cues"))
+            .cloned()
+    };
+    // A library from before there were cues.
+    assert!(note(&go()).unwrap().starts_with("3 of 3 tracks"));
+    cues(
+        &lib,
+        ids[1],
+        &[(2, 61.2346, "Žar", None), (0, 0.0, "In", Some(0x12_34_56))],
+    );
+    let sql = "UPDATE cues SET kind = 'mix_out' WHERE slot = 2";
+    lib.conn().execute(sql, []).unwrap();
+    // Odd rows are data.
+    let odd = "INSERT INTO cues(file_id, slot, kind, position_ms, name, manual)
+               VALUES (?1, 4, 'what', 9e99, 'x', 1), (?1, 5, 'what', 7, 'a\nb', 1)";
+    lib.conn().execute(odd, [ids[1]]).unwrap();
+    let job = go();
+    assert!(note(&job).unwrap().starts_with("2 of 3 tracks"));
+    assert!(note(&job).unwrap().contains("Analyse new tracks"));
+    let got: Vec<_> = job.tracks[1]
+        .cues
+        .iter()
+        .map(|c| (c.slot, c.position_ms, c.name.as_str(), c.color))
+        .collect();
+    let want = [
+        (0, 0, "In", 0x12_34_56),
+        (2, 61_235, "Žar", 0xff_7a_a8),
+        (5, 7, "ab", 0x6f_c3_ff),
+    ];
+    assert_eq!(got, want);
+}
+
 fn job_of(size: u64) -> Job {
     Job {
         playlists: vec![JobPlaylist {
@@ -180,6 +242,7 @@ fn job_of(size: u64) -> Job {
             bpm: 120.0,
             key: Some("Am".into()),
             first_beat_ms: 700.0,
+            cues: Vec::new(),
             size,
             duration_ms: 60_000,
         }],
@@ -274,7 +337,8 @@ fn program_answers() {
             seen.len(),
         )
     };
-    let good = r#"{"event":"result","result":{"playlists":[],"tracks":[],"warnings":["w"]}}"#;
+    let good =
+        r#"{"event":"result","result":{"playlists":[],"tracks":[],"warnings":["w"],"kept":[]}}"#;
     let step = r#"{"event":"progress","step":"export","done":1,"total":2,"message":"m"}"#;
     assert_eq!(
         ask(&format!("{step}\n{good}\n"), 0),
@@ -325,6 +389,12 @@ fn exports_verifies_and_keeps_other_playlists() {
             add(&lib, &path, Some(grid))
         })
         .collect();
+    // C lies after D.
+    let mix_in = (0, 0.9, "Mix in", None);
+    let set = [mix_in, (2, 15.0004, "Mix out", None), (3, 9.0, "Žar", None)];
+    for id in &ids {
+        cues(&lib, *id, &set);
+    }
     playlist(&lib, "Old", &ids[..3]);
     playlist(&lib, "New", &[ids[3], ids[0], ids[3]]);
 
@@ -364,11 +434,49 @@ fn exports_verifies_and_keeps_other_playlists() {
     assert!(bridge.export(&third, &full, &work, &mut |_| ()).is_err());
     assert_eq!(state(), was);
 
+    // On a player pad C moves, and a new cue goes on pad B. The export keeps and reports both.
+    let analysis = &find(&pdb, "New").unwrap().1[0].clone().unwrap().analysis;
+    let dat = on_stick(&mount, analysis).unwrap();
+    for file in [dat.with_extension("EXT"), dat] {
+        let mut bytes = fs::read(&file).unwrap();
+        for at in 0..bytes.len() - 36 {
+            let time = match &bytes[at..at + 4] {
+                b"PCPT" => at + 32,
+                b"PCP2" => at + 20,
+                _ => continue,
+            };
+            // Only pads, not the memory cues.
+            match bytes[at + 12..at + 16] {
+                [0, 0, 0, 3] => bytes[time..time + 4].copy_from_slice(&12_345u32.to_be_bytes()),
+                [0, 0, 0, 1] => {
+                    bytes[at + 15] = 2;
+                    bytes[time..time + 4].copy_from_slice(&2_222u32.to_be_bytes());
+                }
+                _ => {}
+            }
+        }
+        fs::write(&file, bytes).unwrap();
+    }
+    let third = bridge
+        .export(&new, &target(&mount), &work, &mut |_| ())
+        .unwrap();
+    assert!(third.notes[0].starts_with("2 cues that were set on a player stay, on 1 tracks"));
+    assert!(
+        third.notes[1].contains("C of Šum 3.wav"),
+        "{:?}",
+        third.notes
+    );
+
     // Verification notices damage.
     let read = serde_json::json!({"op": "read", "mount": mount, "data_dir": work.join("cdj")});
     let edb = || bridge.run(&read, &mut |_| ()).unwrap().stick().unwrap();
+    let kept = [(2, 2_222), (3, 12_345)].map(|(pad, position_ms)| Kept {
+        track: 0,
+        pad,
+        position_ms,
+    });
     assert!(
-        verify(&mount, &new, None, &edb()).is_err(),
+        verify(&mount, &new, None, &edb(), &kept).is_err(),
         "an unexpected playlist"
     );
     let ok = Before {
@@ -376,33 +484,40 @@ fn exports_verifies_and_keeps_other_playlists() {
         edb: edb(),
         broken: HashSet::new(),
     };
-    verify(&mount, &new, Some(&ok), &edb()).unwrap();
+    verify(&mount, &new, Some(&ok), &edb(), &kept).unwrap();
     let entry = find(&pdb, "New").unwrap().1[0].clone().unwrap();
     for path in [&entry.path, &entry.analysis] {
         let file = on_stick(&mount, path).unwrap();
         let bytes = fs::read(&file).unwrap();
         fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
         assert!(
-            verify(&mount, &new, Some(&ok), &edb()).is_err(),
+            verify(&mount, &new, Some(&ok), &edb(), &kept).is_err(),
             "{path} cut"
         );
         fs::remove_file(&file).unwrap();
         assert!(
-            verify(&mount, &new, Some(&ok), &edb()).is_err(),
+            verify(&mount, &new, Some(&ok), &edb(), &kept).is_err(),
             "{path} missing"
         );
         fs::write(&file, bytes).unwrap();
     }
+    assert!(verify(&mount, &new, Some(&ok), &edb(), &[]).is_err());
+    let mut other = new.clone();
+    other.tracks[0].cues[0].position_ms += 2;
+    assert!(
+        verify(&mount, &other, Some(&ok), &edb(), &kept).is_err(),
+        "a cue 2 ms away"
+    );
     let mut less = edb();
     less.playlists
         .get_mut(&(vec![], "Old".into()))
         .unwrap()
         .pop();
     assert!(
-        verify(&mount, &new, Some(&ok), &less).is_err(),
+        verify(&mount, &new, Some(&ok), &less, &kept).is_err(),
         "databases differ"
     );
-    verify(&mount, &new, Some(&ok), &edb()).unwrap();
+    verify(&mount, &new, Some(&ok), &edb(), &kept).unwrap();
 }
 
 /// Tables grow over many exports; the reader must follow them.

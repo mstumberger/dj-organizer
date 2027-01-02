@@ -41,6 +41,8 @@ pub struct MixStatus {
     pub beats: u32,
     pub seconds: f64,
     pub note: Option<String>,
+    /// Where the two tracks are mixed, and why there.
+    pub used: String,
     /// "before", "overlap" or "after".
     pub phase: &'static str,
     /// Tracks that were left out: place and reason.
@@ -151,16 +153,9 @@ impl Run {
             let mut planned = self.plan(&now, 0.0);
             // From the start of the set, or from shortly before the transition that was asked for.
             if self.whole {
-                let around = plan::pair(
-                    &(&*now[0].1).into(),
-                    &(&*now[1].1).into(),
-                    0.0,
-                    false,
-                    &self.player.style(),
-                );
                 planned.transition.start = match at {
                     0 if !again => Some(0.0),
-                    _ => around.transition.start,
+                    _ => Some(planned.lead),
                 };
             }
             let [out, into] = &now;
@@ -254,6 +249,7 @@ impl Run {
         s.beats = planned.transition.beats;
         s.seconds = planned.transition.length;
         s.note.clone_from(&planned.note);
+        s.used.clone_from(&planned.used);
     }
 
     /// Waits for `ready`, or for the user to ask for another transition. False: stop.

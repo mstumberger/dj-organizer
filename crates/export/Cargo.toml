@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+dj-organizer-analysis.workspace = true
 dj-organizer-core.workspace = true
 anyhow.workspace = true
 # Composed and decomposed accents must give one file name.

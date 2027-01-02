@@ -406,6 +406,7 @@ impl App {
     /// Before the program ends: what the library cannot take now is saved at the next start.
     pub fn finish(&self) {
         self.save_grids(true);
+        self.finish_cues();
         let grids = locked(&self.desk.grids);
         let mut left = grids.left.clone();
         left.extend(grids.pending.values().map(|p| p.change.clone()));

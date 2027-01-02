@@ -1,8 +1,16 @@
 //! A decoded track and what is measured on it once, before it reaches a deck.
 
-use dj_organizer_core::wave::{self, Column};
+use std::sync::OnceLock;
 
-use crate::pyramid::{Pyramid, Span};
+use dj_organizer_core::{
+    structure::{Structure, structure},
+    wave::{self, Column, Levels},
+};
+
+use crate::{
+    plan::Marks,
+    pyramid::{Pyramid, Span},
+};
 
 /// 4 bytes a frame: at most 240 MB for one track, 22 minutes at 44.1 kHz.
 pub const MAX_FRAMES: usize = 60_000_000;
@@ -59,7 +67,11 @@ pub struct Track {
     pub sound: (f64, f64),
     /// See `dj_organizer_core::wave`.
     pub wave: Vec<Column>,
+    /// Set by whoever knows them.
+    pub marks: Marks,
     pyramid: Pyramid,
+    /// Measured as the analysis does it, once the parts are asked for: both must find the same.
+    levels: OnceLock<Vec<Levels>>,
     /// Frames where a hit starts; the time stretch keeps them whole and in place.
     pub(crate) hits: Vec<u32>,
 }
@@ -78,10 +90,22 @@ impl Track {
             trim: trim(&blocks),
             sound: sound(&blocks, hop as f64 / f64::from(rate), seconds),
             wave: wave::columns(&parts, WAVE_COLUMNS),
+            marks: Marks::default(),
             pyramid,
+            levels: OnceLock::new(),
             hits: hits(&blocks, hop),
             frames,
         }
+    }
+
+    /// The parts of the track with this grid, on the time line of the decoded sound.
+    pub fn structure(&self, grid: Grid) -> Structure {
+        let mono = |[l, r]: &[i16; 2]| (f32::from(*l) + f32::from(*r)) / 65_536.0;
+        let blocks = self
+            .levels
+            .get_or_init(|| wave::of_mono(self.frames.iter().map(mono), self.rate));
+        let step = wave::block(self.rate) as f64 / f64::from(self.rate);
+        structure(blocks, step, grid.bpm, grid.downbeat)
     }
 
     pub fn seconds(&self) -> f64 {

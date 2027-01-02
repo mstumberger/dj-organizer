@@ -1,5 +1,6 @@
 //! dj-organizer window: every decision is made here or in the crates, the page only asks.
 
+mod cues;
 mod decks;
 mod desk;
 mod dups;
@@ -15,6 +16,8 @@ mod settings;
 mod tags;
 mod usb;
 
+#[cfg(test)]
+mod cue_tests;
 #[cfg(test)]
 mod deck_tests;
 #[cfg(test)]
@@ -255,6 +258,7 @@ impl App {
             "deck_info" => args(a).and_then(|a| self.deck_info(a)),
             "deck" => args(a).and_then(|a| self.deck(a)),
             "mixer" => args(a).and_then(|a| self.mixer(a)),
+            "deck_cues" => args(a).and_then(|a| self.deck_cues(a)),
             "deck_wave" => args(a).and_then(|a| self.deck_wave(a)),
             "mixer_choices" => args(a).and_then(|a| self.mixer_choices(a)),
             "midi" => Ok(self.midi_view()),
@@ -421,6 +425,7 @@ impl App {
 
     fn set_home(&self, a: HomeArgs) -> anyhow::Result<Value> {
         self.save_grids(true);
+        self.save_cues(true);
         let _job = self.job("Changing the master folder", Stop::No)?;
         let home = PathBuf::from(&a.path);
         ensure!(home.is_absolute(), "a folder starts with /");

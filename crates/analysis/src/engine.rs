@@ -5,7 +5,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-use dj_organizer_core::{CamelotKey, wave::Column};
+use dj_organizer_core::{
+    CamelotKey,
+    structure::{Structure, structure},
+    wave::{self, Column, Levels},
+};
 
 use crate::AnalysisError;
 use crate::keys::tag_key;
@@ -84,6 +88,24 @@ pub struct Both {
     /// The small waveform, see `dj_organizer_core::wave`.
     pub wave: Vec<Column>,
     pub loudness: Loudness,
+    pub sound: Sound,
+}
+
+/// The levels of a track, to find its parts in as soon as the grid is known.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sound {
+    pub blocks: Vec<Levels>,
+    /// Seconds of a block.
+    pub step: f64,
+    /// Where the first block is on the time line of the grid, in seconds.
+    pub start: f64,
+}
+
+impl Sound {
+    /// `first`: a beat 1, in seconds.
+    pub fn structure(&self, bpm: f64, first: f64) -> Structure {
+        structure(&self.blocks, self.step, bpm, first - self.start).later(self.start)
+    }
 }
 
 /// Columns of the stored waveform.
@@ -103,6 +125,7 @@ pub fn analyze_file(path: &Path, range: Range) -> Result<Both, AnalysisError> {
                 *first += shift;
             }
         }
+        both.sound.start = shift / 1000.0;
         both.tag_key = tag_key(path);
         both.loudness = loudness::measure(path).unwrap_or_default();
         Ok(both)
@@ -176,7 +199,11 @@ pub fn analyze_samples(
     if samples.iter().all(|s| s.abs() < 1e-4) {
         return Err(AnalysisError::Audio("the file is silent".into()));
     }
-    let wave = dj_organizer_core::wave::of_mono(&samples, rate, WAVE_COLUMNS);
+    let sound = Sound {
+        blocks: wave::of_mono(samples.iter().copied(), rate),
+        step: wave::block(rate) as f64 / f64::from(rate),
+        start: 0.0,
+    };
     let key = tone::detect(&samples, rate);
     let stratum = stratum(&samples, rate, range)?;
     let bass = bass_share(&samples, rate);
@@ -206,8 +233,9 @@ pub fn analyze_samples(
         key,
         energy,
         tag_key: None,
-        wave,
+        wave: wave::columns(&sound.blocks, WAVE_COLUMNS),
         loudness: Loudness::default(),
+        sound,
     })
 }
 

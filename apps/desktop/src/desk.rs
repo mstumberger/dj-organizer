@@ -12,7 +12,7 @@ use anyhow::{Context, bail, ensure};
 use dj_organizer_player::{Command, Grid, Player, plan::Style, tapped};
 use serde::{Deserialize, Serialize};
 
-use crate::{grids::Grids, hands::Hands, locked};
+use crate::{cues::CueBook, grids::Grids, hands::Hands, locked};
 
 /// Two taps further apart than this do not belong together.
 const TAP_PAUSE: f64 = 2.5;
@@ -58,6 +58,32 @@ pub(crate) enum Action {
     GridTap,
     /// The grid as it was when the track was loaded.
     GridUndo,
+    /// A cue, 0 to 7: go there, or make one here.
+    Pad(u8),
+    /// Move the cue here.
+    PadSet(u8),
+    PadDelete(u8),
+    PadName {
+        slot: u8,
+        name: String,
+    },
+    /// 0xRRGGBB, or the colour of its kind.
+    PadColor {
+        slot: u8,
+        color: Option<u32>,
+    },
+    /// "mix_in", "mix_out", or a plain cue.
+    PadKind {
+        slot: u8,
+        kind: Option<String>,
+    },
+    /// Loop so many beats from the cue on.
+    PadLoop {
+        slot: u8,
+        beats: f64,
+    },
+    /// Automatic cues that were taken away come back.
+    PadRestore,
 }
 
 /// Remembered between starts.
@@ -146,7 +172,9 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub(crate) struct Desk {
     pub player: Arc<Player>,
     pub grids: Mutex<Grids>,
-    /// Held while corrected grids are saved. Taken before `grids`.
+    /// Taken after `grids`.
+    pub cues: Mutex<CueBook>,
+    /// Held while corrected grids and cues are saved. Taken before `grids`.
     pub saving: Mutex<()>,
     pub hands: Mutex<Hands>,
     choices: Mutex<Choices>,
@@ -169,6 +197,7 @@ impl Desk {
         Self {
             player,
             grids: Mutex::new(Grids::load(dir.join("grids.json"))),
+            cues: Mutex::new(CueBook::new(dir.join("cues.db"))),
             saving: Mutex::default(),
             hands: Mutex::new(hands),
             choices: Mutex::new(choices),
@@ -283,6 +312,14 @@ impl Desk {
             | Action::GridHere
             | Action::GridTap
             | Action::GridUndo => return self.correct(d, action, wait),
+            Action::Pad(_)
+            | Action::PadSet(_)
+            | Action::PadDelete(_)
+            | Action::PadName { .. }
+            | Action::PadColor { .. }
+            | Action::PadKind { .. }
+            | Action::PadLoop { .. }
+            | Action::PadRestore => return self.cue(d, action, wait),
         };
         self.send(command, wait)
     }
@@ -329,6 +366,7 @@ impl Desk {
             grids.change(track.id, new)?;
             Some(new)
         };
+        locked(&self.cues).grid_moved(&track, new);
         self.set_grid(track.id, new, wait)
     }
 

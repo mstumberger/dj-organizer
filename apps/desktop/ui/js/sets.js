@@ -116,6 +116,8 @@ export async function sets(box) {
   // ---- what is sent
 
   const known = () => lengths({ ...view.now }, info?.mean_seconds ?? 0);
+  /** For the preview: how long each track is played. */
+  const plannedTimes = () => ({ each: known().each, times: view.now.times });
   function recipe() {
     const s = view.now;
     const { minutes: long, tracks, each, worked } = known();
@@ -373,7 +375,7 @@ export async function sets(box) {
       h('div', { class: 'choices', role: 'group', 'aria-label': 'Time planned for each track' }, choice(null, 'Whole'), TIMES.map((t) => choice(t, minutes(t)))),
       h('p', { class: 'hint' }, shown.each === null
         ? 'Whole tracks: their full lengths are added up. The set gets shorter by the length of each transition.'
-        : 'A track counts until the next one comes in, so each transition counts once. This is your plan: Preview mix and the decks do not follow it yet.'));
+        : 'A track counts until the next one comes in, so each transition counts once. Preview mix follows it: it goes over at the end of that time, moved to the nearest place in a main part.'));
     if (focus >= 0) length.querySelectorAll('input, button')[focus]?.focus();
   }
 
@@ -674,7 +676,7 @@ export async function sets(box) {
     const mean = (of) => slots.reduce((sum, x) => sum + Math.abs(of(x)), 0) / slots.length;
     const drawn = s.wish ? ` On average ${mean((x) => x.bpm - x.wish_bpm).toFixed(1)} BPM and ${mean((x) => x.energy - x.wish_energy).toFixed(1)} energy off your flow.` : '';
     put(list, [
-      h('div', { class: 'row' }, h('span', { class: 'grow' }, `${count(slots.length, 'track')}, ${minutes(long)} ${known().each === null ? 'of whole tracks' : 'planned'}.${drawn}`), mixButtons(ids())),
+      h('div', { class: 'row' }, h('span', { class: 'grow' }, `${count(slots.length, 'track')}, ${minutes(long)} ${known().each === null ? 'of whole tracks' : 'planned'}.${drawn}`), mixButtons(ids(), plannedTimes)),
       bad ? h('p', { class: 'warn' }, `${count(bad, 'step')} marked below ${bad === 1 ? 'breaks' : 'break'} a rule.`) : null,
       guesses ? h('p', { class: 'warn' }, `${count(guesses, 'key')} marked ? ${guesses === 1 ? 'is' : 'are'} not sure. Check by ear.`) : null,
       drawNotice(),
@@ -772,7 +774,7 @@ export async function sets(box) {
             h('button', { type: 'button', class: 'plain up', disabled: i === 0, onclick: () => move(-1, '.up'), 'aria-label': `Move up: ${name}` }, 'Up'),
             h('button', { type: 'button', class: 'plain down', disabled: i === all.length - 1, onclick: () => move(1, '.down'), 'aria-label': `Move down: ${name}` }, 'Down')),
           deckButtons(x),
-          mixFrom(all, i, name))));
+          mixFrom(all, i, name, plannedTimes))));
     return h('li', { class: `${kept ? 'kept' : ''}${x.problem ? ' bad' : ''}` }, lines, under);
   }
 

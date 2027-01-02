@@ -92,7 +92,7 @@ export function startMidi(onview) {
     if (!el) return;
     e.preventDefault();
     const target = el.dataset.midi;
-    const items = [['MIDI Learn', () => learn(target)]];
+    const items = [...(el.menuItems?.() ?? []), ['MIDI Learn', () => learn(target)]];
     if (bindings.some((b) => b.target === target)) items.push(['Remove MIDI', () => forget(target)]);
     const box = el.getBoundingClientRect();
     const point = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY, up: true } : { x: box.left, y: box.bottom };

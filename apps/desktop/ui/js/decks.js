@@ -1,6 +1,7 @@
 // Two decks at the bottom of every screen. Rust plays; this shows where it is and passes on what is pressed.
 
 import { ask, call, message, trackName } from './app.js';
+import { colorOf, cuePads, drawCues, drawParts, flagOf } from './cues.js';
 import { h, keyChip, minutes } from './dom.js';
 import { control } from './knob.js';
 import { bindable, learnLine, midiPanel, showMidi, startMidi } from './midi.js';
@@ -28,7 +29,7 @@ const mark = (el, name, value) => el.getAttribute(name) !== String(value) && el.
 const press = (el, on) => mark(el, 'aria-pressed', Boolean(on));
 
 function deck(name, index) {
-  const d = { serial: 0, info: null, view: null };
+  const d = { serial: 0, info: null, view: null, cues: null };
   const id = name.toLowerCase();
   const send = async (action, value) => take(await ask('deck', { deck: index, action, value }));
   /** A button that a controller can press too, when it has a name there. */
@@ -47,6 +48,7 @@ function deck(name, index) {
   const time = h('span', { class: 'num dim' });
   const key = h('span', {});
   const canvas = h('canvas', { width: 900, height: 40 });
+  const sections = h('canvas', { class: 'parts', height: 1 });
   const wave = h('div', { class: 'wave', role: 'slider', tabindex: '0', 'aria-label': `Position of deck ${name}`, 'aria-valuemin': 0 }, canvas);
   const zoomed = detail(index, {
     label: `deck ${name}`,
@@ -59,6 +61,7 @@ function deck(name, index) {
       return Boolean(view);
     },
   });
+  const pads = cuePads(name, { send, usable: () => !parts.disabled });
   const speed = h('b', { class: 'num' });
   const own = h('span', { class: 'num dim own' });
   const facts = h('span', { class: 'facts' }, speed, own);
@@ -116,7 +119,7 @@ function deck(name, index) {
     h('div', { class: 'knobs' }, h('span', { class: 'badge' }, name), gain.el, knobs[2].el, knobs[1].el, knobs[0].el), level);
   const badge = bindable(h('span', { class: 'badge', title: 'Right-click: let a button of your controller load the selected track here' }, name), `${id}.load`, `Load the selected track on deck ${name}`);
   // The rows are inside a box of their own, because a disabled fieldset gets no right click.
-  const parts = h('fieldset', { 'aria-label': `Controls of deck ${name}`, disabled: true }, h('div', { class: 'rows' },
+  const parts = h('fieldset', { 'aria-label': `Controls of deck ${name}`, disabled: true }, h('div', { class: 'rows' }, pads.el,
     h('div', { class: 'line' }, facts, beats, tempo.el),
     h('div', { class: 'line buttons' }, cue, play, sync, lock,
       button('-4', 'Four beats back', 'jump:-4', () => send('jump', -4)),
@@ -126,7 +129,7 @@ function deck(name, index) {
     gridRow));
   // The zoom works also while a preview has the deck.
   const el = h('section', { class: 'deck rows', 'aria-label': `Deck ${name}` },
-    h('div', { class: 'line' }, badge, title, key, time), wave, zoomed.el, parts);
+    h('div', { class: 'line' }, badge, title, key, time), h('div', {}, sections, wave), zoomed.el, parts);
 
   const seek = (seconds) => {
     if (d.info && !parts.disabled) send('seek', Math.max(0, Math.min(d.info.seconds, seconds)));
@@ -165,7 +168,7 @@ function deck(name, index) {
     const { bpm, first_beat: first, loop } = d.view;
     const x = (t) => t / seconds * width;
     const played = Math.round(x(d.view.heard));
-    const key = [d.serial, width, height, colored, bpm, first].join();
+    const key = [d.serial, width, height, colored, bpm, first, d.cues?.revision].join();
     const picture = [key, played, loop?.start, loop?.end, loop?.on].join();
     if (picture === drawn) return;
     drawn = picture;
@@ -180,6 +183,11 @@ function deck(name, index) {
         b.fillStyle = '#e8eaef';
         for (let t = first; t < seconds; t += every) b.fillRect(t / seconds * width, 0, 1, 5);
       }
+      if (d.cues) {
+        drawCues(base.canvas.getContext('2d'), d.cues.cues, seconds, width, height, Math.max(1, Math.round(devicePixelRatio)));
+        sections.width = width;
+        drawParts(sections, d.cues.sections, seconds);
+      }
     }
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     c.clearRect(0, 0, width, height);
@@ -192,6 +200,20 @@ function deck(name, index) {
     }
     c.fillStyle = '#ff5a4d';
     c.fillRect(played - 1, 0, 2, height);
+  }
+
+  let asked = 0;
+  /** Asked for only when Rust says that they are other ones. */
+  async function loadCues(revision) {
+    asked = revision;
+    const cues = revision ? await ask('deck_cues', { deck: index }) : null;
+    if (asked !== revision) return;
+    d.cues = cues ?? null;
+    pads.show(d.cues?.cues ?? []);
+    zoomed.cues((d.cues?.cues ?? []).map((c) => ({ at: c.at, color: colorOf(c), flag: flagOf(c) })));
+    const note = d.cues?.note;
+    mark(sections, 'title', note ? `Parts of the track: ${note}` : 'Parts of the track: green is the beat, violet a break, grey the intro and the outro');
+    if (d.view) draw();
   }
 
   async function load(serial) {
@@ -210,6 +232,7 @@ function deck(name, index) {
   function show(view, mixing) {
     d.view = view;
     if (view.serial !== d.serial) load(view.serial);
+    if (view.cues !== asked) loadCues(view.cues);
     const info = d.info;
     parts.disabled = strip.disabled = !info || Boolean(mixing);
     say(play, view.playing ? 'Pause' : 'Play');
@@ -298,7 +321,7 @@ function mixText(mix) {
   const long = `${mix.seconds.toFixed(1)} s`;
   const how = mix.beats ? `${mix.beats} beats (${long})${swap ? ', bass swap' : ''}${mix.note ? `, ${mix.note}` : ''}` : `plain crossfade of ${long}, ${mix.note}`;
   const now = { before: 'coming up', overlap: 'mixing now', after: 'done' }[mix.phase];
-  return `Track ${mix.from + 1} into ${mix.to + 1} of ${mix.total}, ${now}: ${how}.${left}`;
+  return `Track ${mix.from + 1} into ${mix.to + 1} of ${mix.total}, ${now}: ${mix.used}; ${how}.${left}`;
 }
 
 /** Shows what Rust says; every answer of the player comes through here. */
@@ -370,27 +393,27 @@ export function deckButtons(track, tabindex = null) {
   }, name)));
 }
 
-/** Plays how the tracks go into each other, from the one at `from` on. */
-async function preview(ids, from, whole) {
+/** Plays how the tracks go into each other, from the one at `from` on. `times`: gives how long the set plays them. */
+async function preview(ids, from, whole, times) {
   setFolded(false);
-  take(await ask('mix_start', { ids, from, whole }));
+  take(await ask('mix_start', { ids, from, whole, ...times?.() }));
 }
 
-export function mixButtons(ids) {
+export function mixButtons(ids, times) {
   const whole = h('input', { type: 'checkbox' });
   return h('span', { class: 'row tight' },
-    h('button', { type: 'button', disabled: ids.length < 2, title: 'Hear the transitions from the first to the last', onclick: () => preview(ids, 0, whole.checked) }, 'Preview mix'),
-    h('label', { class: 'check', title: 'Otherwise only 16 beats before and after each transition' }, whole, 'tracks in full'),
+    h('button', { type: 'button', disabled: ids.length < 2, title: 'Hear the transitions from the first to the last', onclick: () => preview(ids, 0, whole.checked, times) }, 'Preview mix'),
+    h('label', { class: 'check', title: 'Plays every track to its last main part, whatever time the set gives it. The outro is left out, and the next track comes in where its beat starts. Without this: only 16 beats before and after each transition, at the times of the set.' }, whole, 'tracks in full'),
     transitionButton());
 }
 
-export const mixFrom = (ids, from, name) => h('button', {
+export const mixFrom = (ids, from, name, times) => h('button', {
   type: 'button',
   class: 'plain',
   disabled: from >= ids.length - 1,
   title: 'Hear the transition into the next track',
   'aria-label': `Hear the transition from ${name} into the next track`,
-  onclick: () => preview(ids, from, false),
+  onclick: () => preview(ids, from, false, times),
 }, 'Mix');
 
 startMidi(take);

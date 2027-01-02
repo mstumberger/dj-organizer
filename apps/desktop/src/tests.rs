@@ -108,12 +108,26 @@ impl Fixture {
     }
 }
 
-const RATE: u32 = 8_000;
-
 /// A WAV of `seconds`, clicks at `bpm` over a tone; `seed` makes files differ.
 pub(crate) fn wav(path: &Path, seconds: u32, bpm: f64, seed: u32) {
+    let beat = f64::from(RATE) * 60.0 / bpm;
+    let sound = (0..seconds * RATE).map(|i| {
+        let t = f64::from(i) / f64::from(RATE);
+        let click = if f64::from(i) % beat < 200.0 {
+            0.8
+        } else {
+            0.0
+        };
+        click + 0.1 * (t * (220.0 + f64::from(seed)) * std::f64::consts::TAU).sin()
+    });
+    write_wav(path, &sound.collect::<Vec<_>>());
+}
+
+pub(crate) const RATE: u32 = 8_000;
+
+pub(crate) fn write_wav(path: &Path, sound: &[f64]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let samples = seconds * RATE;
+    let samples = sound.len() as u32;
     let mut out = Vec::new();
     out.extend(b"RIFF");
     out.extend((36 + samples * 2).to_le_bytes());
@@ -127,16 +141,8 @@ pub(crate) fn wav(path: &Path, seconds: u32, bpm: f64, seed: u32) {
     out.extend(16u16.to_le_bytes());
     out.extend(b"data");
     out.extend((samples * 2).to_le_bytes());
-    let beat = f64::from(RATE) * 60.0 / bpm;
-    for i in 0..samples {
-        let t = f64::from(i) / f64::from(RATE);
-        let click = if f64::from(i) % beat < 200.0 {
-            0.8
-        } else {
-            0.0
-        };
-        let tone = 0.1 * (t * (220.0 + f64::from(seed)) * std::f64::consts::TAU).sin();
-        out.extend((((click + tone) * 30_000.0) as i16).to_le_bytes());
+    for x in sound {
+        out.extend(((x * 30_000.0) as i16).to_le_bytes());
     }
     fs::write(path, out).unwrap();
 }

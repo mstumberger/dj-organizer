@@ -2,13 +2,14 @@
 //! is read back with rekordcrate, which shares no code with the writer.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Cursor, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
+use backend::anlz::{AnlzCue, merge_cues_into_anlz, read_cues_from_anlz};
 use binrw::BinRead;
 use fallible_iterator::FallibleIterator;
 use rekordcrate::{
@@ -338,6 +339,246 @@ fn cues_on_the_stick_stay() {
     }
 }
 
+/// The four cue lists: (pad or 0, ms, whole entry), from `.DAT` and `.EXT`.
+type Lists = Vec<(String, Vec<(u32, u32, Vec<u8>)>)>;
+
+fn lists(mount: &Path, analysis: &str) -> Lists {
+    let dat = mount.join(analysis.trim_start_matches('/'));
+    let mut out = Vec::new();
+    for file in [dat.clone(), dat.with_extension("EXT")] {
+        let bytes = fs::read(&file).unwrap();
+        let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(number(8) as usize, bytes.len());
+        let mut section = number(4) as usize;
+        while section < bytes.len() {
+            let end = section + number(section + 8) as usize;
+            let tag = String::from_utf8_lossy(&bytes[section..section + 4]);
+            if tag == "PCOB" || tag == "PCO2" {
+                let (count_at, time) = if tag == "PCO2" { (16, 20) } else { (18, 32) };
+                let mut found = Vec::new();
+                let mut cue = section + number(section + 4) as usize;
+                while cue < end {
+                    let next = cue + number(cue + 8) as usize;
+                    let entry = bytes[cue..next].to_vec();
+                    found.push((number(cue + 12), number(cue + time), entry));
+                    cue = next;
+                }
+                let count = &bytes[section + count_at..section + count_at + 2];
+                assert_eq!(count, (found.len() as u16).to_be_bytes());
+                let kind = file.extension().unwrap().to_str().unwrap();
+                out.push((format!("{kind} {tag} {}", number(section + 12)), found));
+            }
+            section = end;
+        }
+    }
+    assert_eq!(out.len(), 6);
+    out
+}
+
+/// What every list must hold for these (pad, ms).
+fn expect(mount: &Path, analysis: &str, pads: &[(u32, u32)], memory: &[u32]) {
+    for (list, cues) in lists(mount, analysis) {
+        let got: Vec<_> = cues.iter().map(|c| (c.0, c.1)).collect();
+        let memory: Vec<_> = memory.iter().map(|ms| (0, *ms)).collect();
+        let want = if list.ends_with('1') { pads } else { &memory };
+        assert_eq!(got, want, "{list}");
+    }
+}
+
+fn cue(slot: u8, position_ms: u32, name: &str) -> Value {
+    json!({"slot": slot, "position_ms": position_ms, "name": name, "color": 0xff_7a_a8})
+}
+
+struct Stick {
+    dir: tempfile::TempDir,
+    mount: PathBuf,
+}
+
+impl Stick {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("stick");
+        fs::create_dir(&mount).unwrap();
+        wav(&dir.path().join("a.wav"), 20, 200.0);
+        wav(&dir.path().join("b.wav"), 21, 300.0);
+        Self { dir, mount }
+    }
+
+    fn send(&self, data: &str, song: &str, cues: &[Value]) -> (Written, Value) {
+        let result = run(&json!({
+            "op": "export", "mount": self.mount, "data_dir": self.dir.path().join(data),
+            "tracks": [{"path": self.dir.path().join(song), "bpm": 120.0, "key": "Am",
+                        "first_beat_ms": 700.0, "cues": cues}],
+            "playlists": [{"name": song, "tracks": [0]}],
+        }));
+        let mut got = pdb(&self.mount).remove(song).unwrap();
+        check(&self.mount, &got[0], (120.0, "Am", 700.0));
+        (got.remove(0), result["result"].clone())
+    }
+
+    /// Kind, ms and name of the rows in `exportLibrary.db`, in their order.
+    fn rows(&self, file: &str) -> Vec<(i64, u32, String)> {
+        let db = self.mount.join("PIONEER/rekordbox/exportLibrary.db");
+        let conn = backend::edb::open_edb_at(&db).unwrap();
+        let all = backend::edb::read_content_cues(&conn).unwrap();
+        let own = all.into_iter().find(|(path, _)| path == file).unwrap().1;
+        own.into_iter()
+            .map(|c| (c.kind, c.position_ms, c.comment))
+            .collect()
+    }
+
+    /// What a player does: it changes only the two analysis files.
+    fn play(&self, analysis: &str, edit: impl Fn(&[u8]) -> Vec<u8>) {
+        let dat = self.mount.join(analysis.trim_start_matches('/'));
+        for file in [dat.with_extension("EXT"), dat] {
+            fs::write(&file, edit(&fs::read(&file).unwrap())).unwrap();
+        }
+    }
+}
+
+fn set(pad: u32, position_ms: u32) -> AnlzCue {
+    AnlzCue {
+        position_ms,
+        hot_cue: pad,
+        color_rgb: (1, 200, 3),
+        ..AnlzCue::default()
+    }
+}
+
+#[test]
+fn cues_get_their_pads_and_follow_the_library() {
+    let stick = Stick::new();
+    // C lies after D, B is free, and two cues share a place.
+    let long = "Š".repeat(40);
+    let first = [
+        cue(0, 700, "Mix in"),
+        cue(2, 15_200, "Mix out"),
+        cue(3, 9_100, &long),
+        cue(7, 700, ""),
+    ];
+    let (got, result) = stick.send("one", "a.wav", &first);
+    assert_eq!(result["kept"], json!([]));
+    let pads = [(1, 700), (3, 15_200), (4, 9_100), (8, 700)];
+    expect(&stick.mount, &got.analysis, &pads, &[700, 9_100, 15_200]);
+    let rows = stick.rows(&got.file);
+    let names: Vec<_> = rows.iter().map(|r| (r.0, r.1, r.2.as_str())).collect();
+    let want = [
+        (0, 700, "Mix in"),
+        (0, 9_100, &long),
+        (0, 15_200, "Mix out"),
+        (1, 700, "Mix in"),
+        (1, 15_200, "Mix out"),
+        (1, 9_100, &long),
+        (1, 700, ""),
+    ];
+    assert_eq!(names, want);
+    let ext = stick
+        .mount
+        .join(got.analysis.trim_start_matches('/'))
+        .with_extension("EXT");
+    for c in read_cues_from_anlz(&fs::read(ext).unwrap()) {
+        assert_eq!((c.color_id, c.color_code), (1, 1));
+        assert_eq!(c.color_rgb, (0xde, 0x44, 0xcf));
+    }
+
+    // Moved, renamed and deleted in the library, from the same and another computer.
+    for (data, at) in [("one", 800), ("two", 801), ("one", 802)] {
+        stick.send(data, "b.wav", &[cue(1, 5_000, "x")]);
+        let (got, _) = stick.send(data, "a.wav", &[cue(1, at, "New"), cue(2, 15_200, "End")]);
+        let pads = [(2, at), (3, 15_200)];
+        expect(&stick.mount, &got.analysis, &pads, &[at, 15_200]);
+        assert_eq!(stick.rows(&got.file).len(), 4, "{data}");
+        assert_eq!(stick.rows(&got.file)[3].2, "End");
+    }
+    let (got, _) = stick.send("two", "a.wav", &[]);
+    expect(&stick.mount, &got.analysis, &[], &[]);
+    assert_eq!(stick.rows(&got.file), []);
+}
+
+#[test]
+fn cues_of_a_player_stay_byte_for_byte() {
+    let stick = Stick::new();
+    let ours = [
+        cue(0, 700, "In"),
+        cue(1, 4_700, "Drop"),
+        cue(2, 15_200, "Out"),
+    ];
+    let (got, _) = stick.send("one", "a.wav", &ours);
+    let (other, _) = stick.send("one", "b.wav", &ours);
+    // On the player: B moved, H and a memory cue new, and the cue on A made a loop.
+    let edit = |file: &[u8]| {
+        let gone = HashSet::from([4_700]);
+        let mut new =
+            merge_cues_into_anlz(file, &gone, &[set(2, 5_001), set(8, 300), set(0, 9_999)]);
+        for (tag, time, kind, end) in [(b"PCPT", 32, 28, 36), (b"PCP2", 20, 16, 24)] {
+            for at in 0..new.len() - 56 {
+                if &new[at..at + 4] == tag
+                    && new[at + 12..at + 16] == [0, 0, 0, 1]
+                    && new[at + time..at + time + 4] == 700u32.to_be_bytes()
+                {
+                    new[at + kind] = 2;
+                    new[at + end..at + end + 4].copy_from_slice(&2_700u32.to_be_bytes());
+                }
+            }
+        }
+        new
+    };
+    stick.play(&got.analysis, edit);
+    stick.play(&other.analysis, edit);
+    let players = |analysis: &str| -> Lists {
+        let mut all = lists(&stick.mount, analysis);
+        for (_, cues) in &mut all {
+            cues.retain(|c| [(1, 700), (2, 5_001), (8, 300), (0, 9_999)].contains(&(c.0, c.1)));
+            // The place in the memory list may change.
+            for c in cues.iter_mut().filter(|c| c.0 == 0 && &c.2[..4] == b"PCPT") {
+                c.2[24..28].fill(0);
+            }
+        }
+        all
+    };
+    let before = players(&got.analysis);
+    assert!(before.iter().all(|l| !l.1.is_empty()));
+    let untouched = lists(&stick.mount, &other.analysis);
+    for data in ["one", "two", "one"] {
+        let (got, result) = stick.send(data, "a.wav", &ours);
+        assert_eq!(players(&got.analysis), before, "{data}");
+        let pads = [(1, 700), (2, 5_001), (3, 15_200), (8, 300)];
+        let memory = [700, 4_700, 9_999, 15_200];
+        expect(&stick.mount, &got.analysis, &pads, &memory);
+        let kept = [(0, 9_999), (1, 700), (2, 5_001), (8, 300)]
+            .map(|(pad, ms)| json!({"track": 0, "pad": pad, "position_ms": ms}));
+        assert_eq!(result["kept"], json!(kept));
+        assert_eq!(lists(&stick.mount, &other.analysis), untouched, "{data}");
+        assert_eq!(stick.rows(&got.file).len(), 8);
+        let db = stick.mount.join("PIONEER/rekordbox/exportLibrary.db");
+        let conn = backend::edb::open_edb_at(&db).unwrap();
+        let sql =
+            "SELECT count(*) FROM cue WHERE kind = 1 AND inUsec = 700000 AND outUsec = 2700000";
+        let loops: i64 = conn.query_row(sql, (), |r| r.get(0)).unwrap();
+        assert_eq!(loops, 1);
+    }
+
+    // Without the list of what was written before, nothing is taken away.
+    fs::write(stick.mount.join(".dj-organizer/cues.json"), b"{\"a\": 7").unwrap();
+    let (got, result) = stick.send("two", "a.wav", &[cue(2, 15_300, "Out")]);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    let pads = [(1, 700), (2, 5_001), (3, 15_200), (8, 300)];
+    let memory = [700, 4_700, 9_999, 15_200, 15_300];
+    expect(&stick.mount, &got.analysis, &pads, &memory);
+}
+
+#[test]
+fn a_damaged_analysis_file_on_the_stick_is_no_crash() {
+    let stick = Stick::new();
+    let ours = [cue(0, 700, "In")];
+    let (got, _) = stick.send("one", "a.wav", &ours);
+    for bytes in [&b""[..], b"PMAI", &[0xff; 200]] {
+        stick.play(&got.analysis, |_| bytes.to_vec());
+        let (got, _) = stick.send("one", "a.wav", &ours);
+        expect(&stick.mount, &got.analysis, &[(1, 700)], &[700]);
+    }
+}
+
 /// The caller already counts the header frame of a LAME file, so nothing is added here.
 #[test]
 fn mp3_grid_is_written_as_given() {
@@ -353,10 +594,13 @@ fn mp3_grid_is_written_as_given() {
         fs::write(&mp3, bytes).unwrap();
         run(&json!({
             "op": "export", "mount": mount, "data_dir": dir.path().join("data"),
-            "tracks": [{"path": mp3, "bpm": 120.0, "key": null, "first_beat_ms": 1050.0}],
+            "tracks": [{"path": mp3, "bpm": 120.0, "key": null, "first_beat_ms": 1050.0,
+                        "cues": [cue(0, 1050, "Mix in")]}],
             "playlists": [{"name": "P", "tracks": [0]}],
         }));
-        let grid = beats(&mount, &pdb(&mount)["P"][0].analysis);
+        let analysis = &pdb(&mount)["P"][0].analysis;
+        expect(&mount, analysis, &[(1, 1050)], &[1050]);
+        let grid = beats(&mount, analysis);
         assert!(
             grid.contains(&(1, 12_000, 1050)),
             "{name}: {:?}",
@@ -370,7 +614,7 @@ fn bad_requests_write_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mount = dir.path().join("stick");
     fs::create_dir(&mount).unwrap();
-    let track = json!({"path": dir.path().join("none.wav"), "bpm": 120.0, "key": "Am", "first_beat_ms": 0.0});
+    let track = json!({"path": dir.path().join("none.wav"), "bpm": 120.0, "key": "Am", "first_beat_ms": 0.0, "cues": []});
     let base = json!({
         "op": "export", "mount": mount, "data_dir": dir.path().join("data"),
         "tracks": [track], "playlists": [{"name": "P", "tracks": [0]}],
@@ -388,6 +632,9 @@ fn bad_requests_write_nothing() {
         with("/playlists", json!([])),
         with("/tracks/0/bpm", json!(0.0)),
         with("/tracks/0/first_beat_ms", json!(-1.0)),
+        with("/tracks/0/cues", json!([cue(8, 0, "")])),
+        with("/tracks/0/cues", json!([cue(1, 0, ""), cue(1, 9, "")])),
+        with("/tracks/0/cues", json!([cue(1, 0, "a\nb")])),
         with("/tracks/0/path", json!("relative.wav")),
         with("/tracks/0/path", json!("/a\n/etc/passwd")),
         with("/mount", json!(dir.path().join("missing"))),

@@ -1,5 +1,9 @@
 //! BPM, key, beatgrid and energy of a track, the library rows that hold them, and the comparison with rekordbox.
 
+#[cfg(test)]
+#[path = "../../core/tests/arrange.rs"]
+mod arrange;
+pub mod cues;
 mod engine;
 pub mod eval;
 mod expected;
@@ -10,7 +14,7 @@ mod store;
 mod tone;
 
 pub use engine::{
-    Both, Estimate, Range, WAVE_BYTES, WAVE_COLUMNS, analyze_file, analyze_samples, fold,
+    Both, Estimate, Range, Sound, WAVE_BYTES, WAVE_COLUMNS, analyze_file, analyze_samples, fold,
     info_frame_ms,
 };
 pub use expected::Expected;
