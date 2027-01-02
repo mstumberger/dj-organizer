@@ -27,6 +27,8 @@ tauri = { version = "2", features = ["custom-protocol"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # The page view that Tauri already uses here, to notice when its process dies.
 webkit2gtk = "3.1"
+# Also here already: Tauri gives back what was asked of the window, not whether it is full screen.
+gtk = "0.19"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

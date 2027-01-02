@@ -6,7 +6,7 @@ use crate::{
     BuildError, EPS, Move, Options, Slot, Track,
     judge::describe,
     jump_limit,
-    plan::{Plan, key_index, plan},
+    plan::{Plan, key_index, plan, rise},
 };
 
 const BEAM: [usize; 2] = [400, 4000];
@@ -111,10 +111,34 @@ pub fn build_until(
     opts: &Options,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Slot>, BuildError> {
-    let plan = plan(tracks, opts)?;
+    find(&plan(tracks, opts)?, stop)
+}
+
+/// As `build_until`, but a steady rise without both ends goes evenly through the tempos of the pool. Where
+/// that is not possible it is any rise.
+pub fn build_even(
+    tracks: &[Track],
+    opts: &Options,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<Slot>, BuildError> {
+    let mut plan = plan(tracks, opts)?;
+    if plan.ramp.is_none()
+        && let Some((a, b)) = rise(tracks, opts)
+    {
+        plan.aim(a, b);
+        match find(&plan, stop) {
+            Err(BuildError::Stopped) => return Err(BuildError::Stopped),
+            Err(_) => plan.line = None,
+            found => return found,
+        }
+    }
+    find(&plan, stop)
+}
+
+fn find(plan: &Plan, stop: &dyn Fn() -> bool) -> Result<Vec<Slot>, BuildError> {
     // Worked out when needed: with a large library this is a good part of the time.
     let reach: [OnceCell<Vec<Bits>>; 2] = Default::default();
-    let drawn = plan.wish_bpm.is_some() || plan.wish_energy.is_some();
+    let drawn = plan.wish_bpm.is_some() || plan.wish_energy.is_some() || plan.line.is_some();
     let beam = if drawn {
         // Long sets are searched narrower, so that the answer still comes while the user waits.
         let width = (BEAM[0] * 40 / plan.n).clamp(100, BEAM[0]);
@@ -130,14 +154,14 @@ pub fn build_until(
         // A step down the wheel is used only when there is no path without one.
         for (apart, down) in [(true, false), (true, true), (false, false), (false, true)] {
             let reach =
-                reach[usize::from(down)].get_or_init(|| reachable(&plan, 0, plan.n - 1, down));
+                reach[usize::from(down)].get_or_init(|| reachable(plan, 0, plan.n - 1, down));
             if !any(&reach[0]) {
                 continue;
             }
             for width in beam {
                 let guide = guided.then_some(reach.as_slice());
-                match search(&plan, width, apart, down, guide, stop) {
-                    Ok(path) => return Ok(describe(&plan, &path)),
+                match search(plan, width, apart, down, guide, stop) {
+                    Ok(path) => return Ok(describe(plan, &path)),
                     Err(BuildError::Stopped) => return Err(BuildError::Stopped),
                     Err(e) => failure = Some(e),
                 }
@@ -147,7 +171,7 @@ pub fn build_until(
     match failure {
         Some(e) => Err(e),
         // No search was worth it; this one names the place where it ends.
-        None => search(&plan, BEAM[0], false, true, None, stop).map(|p| describe(&plan, &p)),
+        None => search(plan, BEAM[0], false, true, None, stop).map(|p| describe(plan, &p)),
     }
 }
 

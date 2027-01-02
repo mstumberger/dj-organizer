@@ -166,27 +166,38 @@ export function confirmTyped(title, lines, word, yes) {
   return result;
 }
 
-/** A folder chosen by walking the disk. Gives its path, or null. */
-export async function chooseFolder(title, start, use = 'Use this folder') {
+/** A folder chosen by walking the disk. Gives its path, or null. With `lists` a playlist file instead. */
+export async function chooseFolder(title, start, use = 'Use this folder', lists = false) {
   let current = null;
+  let chosen = null;
+  const take = (path) => {
+    chosen = path;
+    list.closest('dialog').close();
+  };
   const where = h('p', { class: 'path' });
   const list = h('ul', { class: 'folders' });
   const typed = h('input', { type: 'text', spellcheck: 'false' });
   const show = async (path) => {
-    const found = await ask('folders', { path });
+    const found = await ask('folders', { path, lists });
     if (!found) return;
     current = found.path;
     where.textContent = `Open now: ${found.path}`;
     typed.value = found.path;
-    const item = (label, target) =>
-      h('li', {}, h('button', { type: 'button', class: 'plain', onclick: () => show(target) }, label));
+    const item = (label, target, open = show) =>
+      h('li', {}, h('button', { type: 'button', class: 'plain', onclick: () => open(target) }, label));
     list.replaceChildren(
       ...(found.parent ? [item('Up one folder', found.parent)] : []),
-      ...found.folders.map((f) => item(f.name, f.path)));
+      ...found.folders.map((f) => item(lists ? `${f.name}/` : f.name, f.path)),
+      ...found.lists.map((f) => item(f.name, f.path, take)));
+    if (lists && !found.lists.length) list.append(h('li', { class: 'dim pad' }, 'No .m3u or .m3u8 file in this folder.'));
     list.querySelector('button')?.focus();
   };
   typed.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') show(typed.value);
+    if (e.key !== 'Enter') return;
+    // Else the same press goes on to the button that has the focus once this is closed.
+    e.preventDefault();
+    if (lists && /\.m3u8?$/i.test(typed.value)) take(typed.value.trim());
+    else show(typed.value);
   });
   const body = h('div', {}, where, list,
     h('label', { class: 'field' }, 'Or type a path and press Enter', typed));
@@ -196,7 +207,7 @@ export async function chooseFolder(title, start, use = 'Use this folder') {
     { label: use, value: () => typed.value.trim() || current, class: 'primary' },
   ]);
   await show(start ?? undefined);
-  return result;
+  return result.then((path) => chosen ?? path);
 }
 
 export async function chooseHome() {
@@ -220,32 +231,6 @@ export async function chooseHome() {
     'Scanning only reads the files and notes what it finds.',
   ], 'Scan it');
   if (yes) await app.scanFolder(path);
-}
-
-/** Picks one track of the library by searching. Gives the row, or null. */
-export function pickTrack(title) {
-  let chosen = null;
-  const list = h('ul', { class: 'folders' });
-  const search = h('input', { type: 'search', spellcheck: 'false' });
-  const body = h('div', {}, h('label', { class: 'field' }, 'Search', search), list);
-  const find = async () => {
-    const found = await ask('tracks', { search: search.value, limit: 30 });
-    if (!found) return;
-    list.replaceChildren(...found.rows.map((row) =>
-      h('li', {}, h('button', {
-        type: 'button',
-        class: 'plain',
-        onclick: () => {
-          chosen = row;
-          list.closest('dialog').close();
-        },
-      }, `${trackName(row)}  (${row.bpm?.toFixed(1) ?? '?'} BPM, ${row.key ?? '?'})`))));
-  };
-  search.addEventListener('input', find);
-  const result = dialog(title, body, [{ label: 'Cancel', value: null }]);
-  search.focus();
-  find();
-  return result.then(() => chosen);
 }
 
 export const trackName = (row) =>

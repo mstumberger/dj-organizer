@@ -3,7 +3,9 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use dj_organizer_core::{CamelotKey, Mode};
-use dj_organizer_setbuild::{Length, Options, Point, Track, Wish, alternatives, build, relax};
+use dj_organizer_setbuild::{
+    Length, Options, Point, Track, Wish, alternatives, build, build_even, relax,
+};
 
 fn main() {
     let mut random = 7u64;
@@ -77,7 +79,7 @@ fn main() {
         ("drawn, no way through", &blocked),
     ] {
         let start = Instant::now();
-        let found = build(&pool, opts).is_ok();
+        let found = build_even(&pool, opts, &|| false).is_ok();
         println!(
             "{name}: {} in {:.2} s",
             if found { "found" } else { "nothing" },

@@ -6,7 +6,7 @@ use clap::{Args, Subcommand};
 use dj_organizer_analysis::{self as analysis, Expected, GridEdit, Range, Track, clean, eval};
 use dj_organizer_core::rusqlite::{Connection, OptionalExtension, params};
 use dj_organizer_core::{CamelotKey, Library, MasterLayout};
-use dj_organizer_setbuild::{Length, Options, Point, Slot, Wish, build};
+use dj_organizer_setbuild::{Length, Options, Point, Slot, Wish, build_even};
 use dj_organizer_tags::{self as tags, Sources};
 
 #[derive(Subcommand)]
@@ -403,7 +403,7 @@ fn build_set(conn: &mut Connection, args: &SetArgs) -> anyhow::Result<()> {
         each: args.each,
         ..Options::default()
     };
-    let set = build(&pool, &options)?;
+    let set = build_even(&pool, &options, &|| false)?;
     print_set(&set, &tracks, args.each.is_none());
     if let Some(name) = &args.name {
         save_playlist(conn, name, &set)?;

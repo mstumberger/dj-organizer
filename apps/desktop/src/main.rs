@@ -1,5 +1,7 @@
 //! dj-organizer window. The work and every decision are in the library; this file only connects it to Tauri.
 
+mod screen;
+
 use std::sync::Arc;
 
 use dj_organizer_desktop::{App, Progress, SoundCard, System, SystemPorts};
@@ -8,11 +10,16 @@ use tauri::{Manager, State, WindowEvent, ipc::Channel};
 
 #[tauri::command]
 async fn api(
+    window: tauri::WebviewWindow,
     app: State<'_, Arc<App>>,
     cmd: String,
     args: Value,
     on_progress: Channel<Progress>,
 ) -> Result<Value, String> {
+    // The one request that is about the window.
+    if cmd == "full_screen" {
+        return Ok(screen::request(&window, args["change"].as_str()));
+    }
     let app = app.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.dispatch(&cmd, args, &mut |p| {
@@ -84,23 +91,29 @@ fn main() {
             let own = Arc::new(own.with_midi(Box::new(SystemPorts::default())));
             own.watch();
             app.manage(own);
-            #[cfg(target_os = "linux")]
+            app.manage(screen::Shown::default());
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "linux")]
                 revive_page(&window)?;
+                screen::open(&window)?;
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![api])
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // Half a format or half an export leaves an unusable stick.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            WindowEvent::CloseRequested { api, .. } => {
                 let app = window.state::<Arc<App>>();
                 if app.keeps_window_open() {
                     api.prevent_close();
                 } else {
+                    screen::closing(window);
                     app.finish();
                 }
             }
+            #[cfg(not(target_os = "linux"))]
+            WindowEvent::Resized(_) => screen::resized(window),
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("the window could not be opened");

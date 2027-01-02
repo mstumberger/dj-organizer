@@ -1,8 +1,10 @@
 //! Looks at sets as they are: the reason of each step, what is wrong with it, what else would fit.
 
+use std::collections::HashSet;
+
 use crate::{
-    BuildError, EPS, Length, Move, Options, Slot, Track,
-    plan::{MAX_PITCH, Plan, plan, played},
+    BuildError, EPS, Length, Move, Options, Point, Slot, Track, Wish,
+    plan::{MAX_PITCH, Plan, plan, plan_beside, played},
 };
 
 /// What one step breaks. Never refuses: the user decides.
@@ -101,6 +103,13 @@ pub struct Alternative {
     pub next_problem: String,
 }
 
+/// A place in a set, from 1: that of a track that is there, or a new one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    Replace(usize),
+    Insert(usize),
+}
+
 /// The best tracks for one place (from 1) with all others staying. Those that keep every rule come first.
 pub fn alternatives(
     tracks: &[Track],
@@ -109,17 +118,38 @@ pub fn alternatives(
     position: usize,
     count: usize,
 ) -> Result<Vec<Alternative>, BuildError> {
-    let opts = as_given(opts, ids);
-    let plan = plan(tracks, &opts)?;
-    let path: Vec<usize> = plan.fixed.iter().flatten().copied().collect();
-    let Some(at) = position.checked_sub(1).filter(|p| *p < path.len()) else {
-        return Err(BuildError::Invalid(format!(
-            "position {position} is outside the set of {}",
-            path.len()
-        )));
+    let none = HashSet::new();
+    fits(tracks, &none, opts, ids, Gap::Replace(position), count)
+}
+
+/// As `alternatives`, for any gap. Tracks in `outside` are judged too, without being part of the pool.
+pub fn fits(
+    tracks: &[Track],
+    outside: &HashSet<i64>,
+    opts: &Options,
+    ids: &[i64],
+    gap: Gap,
+    count: usize,
+) -> Result<Vec<Alternative>, BuildError> {
+    let mut opts = as_given(opts, ids);
+    let (position, places) = match gap {
+        Gap::Replace(p) => (p, ids.len()),
+        Gap::Insert(p) => (p, ids.len() + 1),
     };
-    let before = at.checked_sub(1).map(|p| path[p]);
-    let after = path.get(at + 1).copied();
+    if position == 0 || position > places {
+        return Err(BuildError::Invalid(format!(
+            "position {position} is outside the set of {places}"
+        )));
+    }
+    if let Gap::Insert(_) = gap {
+        opts.length = Length::Tracks(places);
+        let shifted = |(p, id)| (if p >= position { p + 1 } else { p }, id);
+        opts.locks = opts.locks.into_iter().map(shifted).collect();
+    }
+    let plan = plan_beside(tracks, outside, &opts)?;
+    let at = position - 1;
+    let before = at.checked_sub(1).and_then(|p| plan.fixed[p]);
+    let after = plan.fixed.get(at + 1).copied().flatten();
     let step = |place: usize, from: usize, to: usize| {
         let key = Move::between(plan.key(place - 1, from), plan.key(place, to));
         key.map_or(0.0, Move::cost)
@@ -157,4 +187,57 @@ pub fn alternatives(
             }),
         })
         .collect())
+}
+
+/// Most points of a curve made from tracks: more cannot be told apart, or moved, on the page.
+const POINTS: usize = 20;
+
+/// The flow of a set as it is: curves with few points that stay within 1 BPM and 1 energy of the tracks
+/// and fall where the tracks fall, as far as the points last.
+pub fn follow(set: &[Slot]) -> Wish {
+    let curve = |of: fn(&Slot) -> f64, min: f64, max: f64| {
+        let (Some(first), Some(last)) = (set.first(), set.last()) else {
+            return Vec::new();
+        };
+        let point = |at: f64, s: &Slot| Point {
+            at,
+            value: of(s).clamp(min, max),
+        };
+        let mut all = vec![point(0.0, first)];
+        all.extend(set.iter().map(|s| point(s.at, s)));
+        all.push(point(1.0, last));
+        thin(all)
+    };
+    Wish {
+        bpm: curve(|s| s.bpm, 20.0, 400.0),
+        energy: curve(|s| f64::from(s.energy), 1.0, 10.0),
+    }
+}
+
+/// Leaves out the points that say least.
+fn thin(all: Vec<Point>) -> Vec<Point> {
+    // Indices of the points that stay.
+    let mut stay: Vec<usize> = (0..all.len()).collect();
+    // What is lost without the point at `i`: whether a fall is hidden, and the largest distance.
+    let loss = |stay: &[usize], i: usize| -> (bool, f64) {
+        let (a, b) = (stay[i - 1], stay[i + 1]);
+        let slope = (all[b].value - all[a].value) / (all[b].at - all[a].at);
+        let most = (a + 1..b)
+            .map(|k| (all[a].value + slope * (all[k].at - all[a].at) - all[k].value).abs())
+            .fold(0.0, f64::max);
+        let hides = slope >= 0.0 && all[a..=b].windows(2).any(|w| w[1].value < w[0].value);
+        (hides, most)
+    };
+    while stay.len() > 2 {
+        let cheapest = (1..stay.len() - 1)
+            .map(|i| (loss(&stay, i), i))
+            .min_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        match cheapest {
+            Some(((hides, most), i)) if stay.len() > POINTS || (!hides && most <= 1.0) => {
+                stay.remove(i);
+            }
+            _ => break,
+        }
+    }
+    stay.into_iter().map(|i| all[i]).collect()
 }

@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 use dj_organizer_core::CamelotKey;
 use serde::{Deserialize, Serialize};
 
-pub use judge::{Alternative, alternatives, check};
-pub use plan::played;
+pub use judge::{Alternative, Gap, alternatives, check, fits, follow};
+pub use plan::{played, rise};
 pub use relax::{Blocked, Fix, Place, relax};
-pub use search::{build, build_until};
+pub use search::{build, build_even, build_until};
 
 pub(crate) const EPS: f64 = 1e-9;
 
